@@ -1,0 +1,41 @@
+{
+  "manifest_version": 3,
+  "name": "Kinopub Downloader",
+  "version": "0.1.0",
+  "description": "Extension-first Kinopub downloader hub for queueing and tracking local ffmpeg jobs.",
+  "permissions": [
+    "storage",
+    "tabs",
+    "scripting",
+    "webRequest"
+  ],
+  "host_permissions": [
+    "https://kino.pub/*",
+    "https://*.kino.pub/*",
+    "https://*/*",
+    "http://127.0.0.1/*",
+    "http://localhost/*",
+    "ws://127.0.0.1/*",
+    "ws://localhost/*"
+  ],
+  "background": {
+    "service_worker": "service_worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://kino.pub/*",
+        "https://*.kino.pub/*"
+      ],
+      "js": [
+        "content_script.js"
+      ],
+      "run_at": "document_start"
+    }
+  ],
+  "options_page": "options.html",
+  "action": {
+    "default_title": "Kinopub Downloader",
+    "default_popup": "popup.html"
+  }
+}

@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Kinopub Downloader Settings</title>
+    <style>
+      body {
+        margin: 0;
+        padding: 28px;
+        font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #f4f2ee;
+        color: #16181c;
+      }
+      .card {
+        max-width: 760px;
+        background: rgba(255, 255, 255, 0.94);
+        border: 1px solid rgba(22, 24, 28, 0.1);
+        border-radius: 22px;
+        padding: 24px;
+        box-shadow: 0 18px 40px rgba(22, 24, 28, 0.08);
+      }
+      h1 {
+        margin: 0 0 8px;
+        font-size: 1.25rem;
+      }
+      p {
+        margin: 0;
+        color: #69707a;
+        line-height: 1.55;
+      }
+      label {
+        display: grid;
+        gap: 8px;
+        margin-top: 20px;
+        font-weight: 600;
+      }
+      input,
+      textarea {
+        padding: 12px 14px;
+        border-radius: 14px;
+        border: 1px solid rgba(22, 24, 28, 0.14);
+        font: inherit;
+        background: #fff;
+        color: #16181c;
+      }
+      textarea {
+        min-height: 84px;
+        resize: vertical;
+      }
+      .actions {
+        display: flex;
+        gap: 10px;
+        margin-top: 18px;
+      }
+      button {
+        border: 0;
+        border-radius: 14px;
+        padding: 11px 15px;
+        font: inherit;
+        cursor: pointer;
+      }
+      .primary {
+        background: #445266;
+        color: #fff;
+        font-weight: 700;
+      }
+      .ghost {
+        background: rgba(22, 24, 28, 0.05);
+        color: #16181c;
+      }
+      .status {
+        margin-top: 14px;
+        color: #69707a;
+        min-height: 1.4em;
+      }
+      code {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="card">
+      <h1>Kinopub Downloader Settings</h1>
+      <p>
+        The popup talks directly to the local Python worker over <code>localhost</code>.
+        The start command is shown when the backend is offline.
+      </p>
+
+      <label>
+        Worker HTTP base URL
+        <input id="workerUrl" type="text" placeholder="http://127.0.0.1:8766">
+      </label>
+
+      <label>
+        Worker start command
+        <textarea id="workerCommand" placeholder="cd /path/to/project && python3 download_video.py serve"></textarea>
+      </label>
+
+      <div class="actions">
+        <button id="saveButton" class="primary" type="button">Save</button>
+        <button id="resetButton" class="ghost" type="button">Reset Default</button>
+      </div>
+
+      <div id="status" class="status"></div>
+    </main>
+    <script src="options.js"></script>
+  </body>
+  </html>

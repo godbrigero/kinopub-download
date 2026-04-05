@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Kinopub Downloader</title>
+    <link rel="stylesheet" href="popup.css">
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow">Kinopub Downloader</div>
+          <div id="workerStatus" class="status-row">Worker · checking</div>
+        </div>
+        <button id="openSettingsButton" class="icon-button" type="button" title="Settings">Settings</button>
+      </header>
+
+      <nav class="tabs" aria-label="Sections">
+        <button id="tabCurrent" class="tab is-active" type="button">Current Page</button>
+        <button id="tabQueue" class="tab" type="button">Queue</button>
+      </nav>
+
+      <section id="paneCurrent" class="pane is-active">
+        <div id="currentPageContent" class="stack"></div>
+      </section>
+
+      <section id="paneQueue" class="pane">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Queue</div>
+            <div class="section-copy">Live worker state and finished downloads.</div>
+          </div>
+          <button id="refreshQueueButton" class="button ghost small" type="button">Refresh</button>
+        </div>
+        <div id="queueContent" class="stack"></div>
+      </section>
+
+      <section id="paneSettings" class="pane">
+        <div class="section-head">
+          <div>
+            <div class="section-title">Settings</div>
+            <div class="section-copy">Local worker connection and the command shown when the backend is offline.</div>
+          </div>
+        </div>
+
+        <div class="card settings-card">
+          <div class="field">
+            <label for="workerUrlInput">Worker HTTP base URL</label>
+            <input id="workerUrlInput" class="input" type="text" placeholder="http://127.0.0.1:8766">
+          </div>
+
+          <div class="field">
+            <label for="workerCommandInput">Worker start command</label>
+            <textarea id="workerCommandInput" class="textarea" placeholder="cd /path/to/project && python3 download_video.py serve"></textarea>
+          </div>
+
+          <div class="inline-actions">
+            <button id="saveSettingsButton" class="button primary" type="button">Save</button>
+            <button id="resetSettingsButton" class="button ghost" type="button">Reset Default</button>
+          </div>
+
+          <div id="settingsStatus" class="muted"></div>
+        </div>
+      </section>
+    </main>
+    <script src="popup.js"></script>
+  </body>
+  </html>
