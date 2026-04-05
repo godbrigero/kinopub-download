@@ -56,6 +56,7 @@ FFMPEG_DURATION_PATTERN = re.compile(r"Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)")
 FFMPEG_TIME_PATTERN = re.compile(r"\btime=(\d+:\d+:\d+(?:\.\d+)?)")
 FFMPEG_SPEED_PATTERN = re.compile(r"\bspeed=\s*([0-9.]+x)")
 ITEM_PAGE_PATTERN = re.compile(r"/item/(?:view|play)/(\d+)", re.IGNORECASE)
+ITEM_EPISODE_PATTERN = re.compile(r"/item/(?:view|play)/\d+/s(\d+)e(\d+)", re.IGNORECASE)
 
 
 class WorkerConfig(BaseModel):
@@ -376,14 +377,40 @@ def parse_item_id_from_page(value: str) -> int | None:
         return None
 
 
+def parse_season_episode_from_page(value: str) -> tuple[int | None, int | None]:
+    match = ITEM_EPISODE_PATTERN.search(value)
+    if not match:
+        return None, None
+    try:
+        return int(match.group(1)), int(match.group(2))
+    except ValueError:
+        return None, None
+
+
+def resolve_request_media_context(
+    request: PreparedItemRequest,
+) -> tuple[str, int | None, int | None]:
+    season_from_page, episode_from_page = parse_season_episode_from_page(request.page)
+    season_number = request.season_number if request.season_number is not None else season_from_page
+    episode_number = request.episode_number if request.episode_number is not None else episode_from_page
+
+    kind = normalize_item_kind(request.kind)
+    if kind != "episode" and season_number is not None and episode_number is not None:
+        if season_number > 0 or episode_number > 1:
+            kind = "episode"
+
+    return kind, season_number, episode_number
+
+
 def choose_display_label(request: PreparedItemRequest) -> str:
     if clean_text(request.queue_label):
         return clean_text(request.queue_label)
 
-    if normalize_item_kind(request.kind) == "episode":
+    kind, season_number, episode_number = resolve_request_media_context(request)
+    if kind == "episode":
         show_title = clean_text(request.show_title or request.title)
-        season = request.season_number if request.season_number is not None else 0
-        episode = request.episode_number if request.episode_number is not None else 0
+        season = season_number if season_number is not None else 0
+        episode = episode_number if episode_number is not None else 0
         code = f"S{season:02d}E{episode:02d}"
         episode_title = clean_text(request.episode_title)
         if episode_title:
@@ -419,8 +446,9 @@ def build_movie_output_path(request: PreparedItemRequest, output_dir: Path) -> P
 
 def build_episode_output_path(request: PreparedItemRequest, output_dir: Path) -> Path:
     show_title = sanitize_file_name(clean_text(request.show_title or request.title) or "Show")
-    season_number = request.season_number if request.season_number is not None else 0
-    episode_number = request.episode_number if request.episode_number is not None else 0
+    _, resolved_season_number, resolved_episode_number = resolve_request_media_context(request)
+    season_number = resolved_season_number if resolved_season_number is not None else 0
+    episode_number = resolved_episode_number if resolved_episode_number is not None else 0
     episode_title = clean_text(request.episode_title)
     base_name = f"{show_title} - S{season_number:02d}E{episode_number:02d}"
     if episode_title:
@@ -446,9 +474,10 @@ def resolve_output_path(
         return existing_output_path
 
     output_dir.mkdir(parents=True, exist_ok=True)
+    kind, _, _ = resolve_request_media_context(request)
     candidate = (
         build_episode_output_path(request, output_dir)
-        if normalize_item_kind(request.kind) == "episode"
+        if kind == "episode"
         else build_movie_output_path(request, output_dir)
     )
     candidate = candidate.resolve()
@@ -528,6 +557,7 @@ class WorkerManager:
 
     def metadata_from_request(self, request: PreparedItemRequest) -> dict[str, Any]:
         item_id = request.item_id if request.item_id is not None else parse_item_id_from_page(request.page)
+        kind, season_number, episode_number = resolve_request_media_context(request)
         return {
             "page": request.page,
             "item_id": item_id,
@@ -538,11 +568,11 @@ class WorkerManager:
             "year": clean_text(request.year) or None,
             "duration": clean_text(request.duration) or None,
             "poster": clean_text(request.poster) or None,
-            "kind": normalize_item_kind(request.kind),
-            "show_title": clean_text(request.show_title) or None,
-            "season_number": request.season_number,
-            "episode_number": request.episode_number,
-            "episode_title": clean_text(request.episode_title) or None,
+            "kind": kind,
+            "show_title": clean_text(request.show_title or request.title) or None if kind == "episode" else None,
+            "season_number": season_number if kind == "episode" else None,
+            "episode_number": episode_number if kind == "episode" else None,
+            "episode_title": clean_text(request.episode_title) or None if kind == "episode" else None,
             "audio_tracks": list(request.audio_tracks or []),
             "audio_label": clean_text(request.audio_label) or None,
         }

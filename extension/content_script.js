@@ -427,12 +427,16 @@
   function inferKind() {
     const first = playlistEntry();
     const seasons = playlistSeasons();
-    const seasonNumber = Number.isFinite(Number(first.season)) ? Number(first.season) : null;
-    const episodeNumber = Number.isFinite(Number(first.episode)) ? Number(first.episode) : null;
+    const { seasonNumber, episodeNumber } = parseSeasonEpisode();
     const episodeTitle = String(first.episode_title || "").trim();
     const multiSeason = seasons.some((entry) => Number(entry?.season) > 0 || Number(entry?.count) > 1);
     const multiPlaylist = playlistItems().length > 1;
+    const explicitEpisodePath =
+      seasonNumber !== null &&
+      episodeNumber !== null &&
+      (seasonNumber > 0 || episodeNumber > 1);
     const clearlyEpisodic =
+      explicitEpisodePath ||
       Boolean(episodeTitle) ||
       multiSeason ||
       multiPlaylist ||

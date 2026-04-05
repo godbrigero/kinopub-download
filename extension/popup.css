@@ -112,6 +112,39 @@ body {
   gap: 14px;
 }
 
+.advanced-panel {
+  border: 1px solid rgba(24, 27, 32, 0.1);
+  border-radius: 16px;
+  background: rgba(24, 27, 32, 0.03);
+  padding: 12px;
+}
+
+.advanced-panel summary {
+  cursor: pointer;
+  font-weight: 700;
+  list-style: none;
+}
+
+.advanced-panel summary::-webkit-details-marker {
+  display: none;
+}
+
+.advanced-stack {
+  display: grid;
+  gap: 12px;
+  margin-top: 12px;
+}
+
+.episode-override-fields {
+  display: none;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
+}
+
+.episode-override-fields.is-visible {
+  display: grid;
+}
+
 .preview-head {
   display: grid;
   grid-template-columns: 88px 1fr;

@@ -33,6 +33,12 @@ const state = {
   activeTab: null,
   currentPreview: null,
   currentPreviewError: null,
+  currentOverrideKey: null,
+  currentOverrides: {
+    kind: "auto",
+    seasonNumber: "",
+    episodeNumber: "",
+  },
   jobs: [],
   downloads: [],
   loadingPreview: false,
@@ -99,6 +105,68 @@ function audioPatternForSelection(label) {
     return DEFAULT_AUDIO_PATTERN;
   }
   return exactAudioPattern(label);
+}
+
+
+function normalizePositiveInteger(value) {
+  const parsed = Number.parseInt(String(value ?? "").trim(), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
+}
+
+
+function syncCurrentOverrides() {
+  const preview = state.currentPreview;
+  const key = preview ? normalizePageUrl(preview.page || state.activeTab?.url || "") : null;
+  if (!preview || !key) {
+    state.currentOverrideKey = null;
+    state.currentOverrides = { kind: "auto", seasonNumber: "", episodeNumber: "" };
+    return;
+  }
+
+  if (state.currentOverrideKey === key) {
+    return;
+  }
+
+  state.currentOverrideKey = key;
+  state.currentOverrides = {
+    kind: "auto",
+    seasonNumber:
+      preview.season_number != null && Number.isFinite(Number(preview.season_number))
+        ? String(preview.season_number)
+        : "",
+    episodeNumber:
+      preview.episode_number != null && Number.isFinite(Number(preview.episode_number))
+        ? String(preview.episode_number)
+        : "",
+  };
+}
+
+
+function applyAdvancedOverrides(item) {
+  const overrideKind = state.currentOverrides.kind;
+  const seasonNumber = normalizePositiveInteger(state.currentOverrides.seasonNumber);
+  const episodeNumber = normalizePositiveInteger(state.currentOverrides.episodeNumber);
+
+  if (overrideKind === "movie") {
+    item.kind = "movie";
+    item.show_title = null;
+    item.season_number = null;
+    item.episode_number = null;
+    item.episode_title = null;
+    item.queue_label = null;
+    return;
+  }
+
+  if (overrideKind === "episode") {
+    if (seasonNumber == null || episodeNumber == null) {
+      throw new Error("For a show override, set both Season and Episode.");
+    }
+    item.kind = "episode";
+    item.show_title = item.show_title || item.title || null;
+    item.season_number = seasonNumber;
+    item.episode_number = episodeNumber;
+    item.queue_label = null;
+  }
 }
 
 
@@ -269,9 +337,11 @@ async function inspectCurrentPage() {
 
     state.currentPreview = response?.preview || null;
     state.currentPreviewError = null;
+    syncCurrentOverrides();
   } catch (error) {
     state.currentPreview = null;
     state.currentPreviewError = String(error?.message || error);
+    syncCurrentOverrides();
   } finally {
     state.loadingPreview = false;
     render();
@@ -351,6 +421,8 @@ async function submitCurrentPage() {
     if (!item || !item.page || !item.manifest_url) {
       throw new Error("The current page did not return a valid prepared item.");
     }
+
+    applyAdvancedOverrides(item);
 
     if (resumable) {
       await fetchWorkerJson(`/jobs/${resumable.jobId}/items/${resumable.itemId}/resume`, {
@@ -467,6 +539,7 @@ function renderCurrentPage() {
     .join("");
 
   const tracks = Array.isArray(preview.audio_tracks) ? preview.audio_tracks : [];
+  syncCurrentOverrides();
   const selectedAudio = pickDefaultAudio(preview, resumable);
   const audioOptions = tracks.length
     ? tracks
@@ -491,6 +564,8 @@ function renderCurrentPage() {
          <strong>Before you queue it</strong>
          <div class="muted">Preparing usually takes about 5 seconds. Once the item appears in Queue, you can close the popup and the download will keep running in the worker.</div>
        </div>`;
+  const overrideKind = state.currentOverrides.kind || "auto";
+  const showOverride = overrideKind === "episode";
 
   container.innerHTML = `
     ${offlineNotice}
@@ -510,6 +585,48 @@ function renderCurrentPage() {
           ${audioOptions}
         </select>
       </div>
+
+      <details class="advanced-panel" ${showOverride ? "open" : ""}>
+        <summary>Advanced options</summary>
+        <div class="advanced-stack">
+          <div class="field">
+            <label for="kindOverrideSelect">Type override</label>
+            <select id="kindOverrideSelect" class="select">
+              <option value="auto"${overrideKind === "auto" ? " selected" : ""}>Auto detect</option>
+              <option value="movie"${overrideKind === "movie" ? " selected" : ""}>Movie</option>
+              <option value="episode"${overrideKind === "episode" ? " selected" : ""}>Show</option>
+            </select>
+          </div>
+
+          <div id="episodeOverrideFields" class="episode-override-fields${showOverride ? " is-visible" : ""}">
+            <div class="field">
+              <label for="seasonOverrideInput">Season</label>
+              <input
+                id="seasonOverrideInput"
+                class="input"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="1"
+                value="${escapeHtml(state.currentOverrides.seasonNumber)}"
+              >
+            </div>
+
+            <div class="field">
+              <label for="episodeOverrideInput">Episode</label>
+              <input
+                id="episodeOverrideInput"
+                class="input"
+                type="number"
+                min="1"
+                step="1"
+                placeholder="1"
+                value="${escapeHtml(state.currentOverrides.episodeNumber)}"
+              >
+            </div>
+          </div>
+        </div>
+      </details>
 
       ${manifestNotice}
       ${preparingNotice}
@@ -531,6 +648,16 @@ function renderCurrentPage() {
     </div>
   `;
 
+  document.getElementById("kindOverrideSelect")?.addEventListener("change", (event) => {
+    state.currentOverrides.kind = event.target.value;
+    render();
+  });
+  document.getElementById("seasonOverrideInput")?.addEventListener("input", (event) => {
+    state.currentOverrides.seasonNumber = event.target.value;
+  });
+  document.getElementById("episodeOverrideInput")?.addEventListener("input", (event) => {
+    state.currentOverrides.episodeNumber = event.target.value;
+  });
   document.getElementById("submitCurrentButton")?.addEventListener("click", submitCurrentPage);
 }
 
