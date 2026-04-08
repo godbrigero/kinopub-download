@@ -15,6 +15,8 @@ const elements = {
   paneSettings: document.getElementById("paneSettings"),
   currentPageContent: document.getElementById("currentPageContent"),
   queueContent: document.getElementById("queueContent"),
+  queueSectionCopy: document.getElementById("queueSectionCopy"),
+  toggleQueueButton: document.getElementById("toggleQueueButton"),
   refreshQueueButton: document.getElementById("refreshQueueButton"),
   workerUrlInput: document.getElementById("workerUrlInput"),
   workerCommandInput: document.getElementById("workerCommandInput"),
@@ -81,6 +83,165 @@ function normalizePageUrl(value) {
   } catch (error) {
     return String(value || "");
   }
+}
+
+
+function normalizeMediaKey(value) {
+  return String(value || "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, " ")
+    .trim();
+}
+
+
+function stripExtension(value) {
+  return String(value || "").replace(/\.[^.]+$/, "");
+}
+
+
+function parseDownloadEntry(entry) {
+  const relativePath = String(entry?.relative_path || entry?.path || "");
+  const parts = relativePath.split("/").filter(Boolean);
+  const fileName = parts.at(-1) || "";
+  const fileStem = stripExtension(fileName);
+
+  if (parts.length >= 3) {
+    const seasonMatch = parts[1].match(/^Season\s+(\d+)$/i);
+    if (seasonMatch) {
+      const showTitle = parts[0];
+      const codeMatch = fileStem.match(/S(\d+)E(\d+)/i);
+      const titleMatch = fileStem.match(/S\d+E\d+\s*-\s*(.+)$/i);
+      const seasonNumber = Number.parseInt(seasonMatch[1], 10);
+      const episodeNumber = codeMatch ? Number.parseInt(codeMatch[2], 10) : null;
+      return {
+        kind: "episode",
+        showTitle,
+        showKey: normalizeMediaKey(showTitle),
+        seasonNumber: Number.isFinite(seasonNumber) ? seasonNumber : null,
+        episodeNumber: Number.isFinite(episodeNumber) ? episodeNumber : null,
+        episodeCode: codeMatch ? `S${codeMatch[1].padStart(2, "0")}E${codeMatch[2].padStart(2, "0")}` : null,
+        episodeTitle: titleMatch ? titleMatch[1].trim() : null,
+        fileName,
+        relativePath,
+        size: entry?.size || "",
+        modifiedAt: Number(entry?.modified_at || 0),
+      };
+    }
+  }
+
+  const movieTitle = parts.length >= 2 ? parts[0] : fileStem || relativePath;
+  return {
+    kind: "movie",
+    movieTitle,
+    movieKey: normalizeMediaKey(movieTitle),
+    fileName,
+    relativePath,
+    size: entry?.size || "",
+    modifiedAt: Number(entry?.modified_at || 0),
+  };
+}
+
+
+function groupDownloads(entries) {
+  const showsByKey = new Map();
+  const movies = [];
+
+  for (const entry of entries || []) {
+    const parsed = parseDownloadEntry(entry);
+    if (parsed.kind === "episode") {
+      const existingShow = showsByKey.get(parsed.showKey) || {
+        showTitle: parsed.showTitle,
+        showKey: parsed.showKey,
+        seasonsByNumber: new Map(),
+      };
+      const seasonKey = parsed.seasonNumber ?? 0;
+      const existingSeason = existingShow.seasonsByNumber.get(seasonKey) || {
+        seasonNumber: parsed.seasonNumber,
+        episodes: [],
+      };
+      existingSeason.episodes.push(parsed);
+      existingShow.seasonsByNumber.set(seasonKey, existingSeason);
+      showsByKey.set(parsed.showKey, existingShow);
+      continue;
+    }
+
+    movies.push(parsed);
+  }
+
+  const shows = Array.from(showsByKey.values()).map((show) => {
+    const seasons = Array.from(show.seasonsByNumber.values())
+      .sort((left, right) => (left.seasonNumber ?? 0) - (right.seasonNumber ?? 0))
+      .map((season) => ({
+        seasonNumber: season.seasonNumber,
+        episodes: season.episodes.sort((left, right) => {
+          const leftEpisode = left.episodeNumber ?? 0;
+          const rightEpisode = right.episodeNumber ?? 0;
+          if (leftEpisode !== rightEpisode) {
+            return leftEpisode - rightEpisode;
+          }
+          return right.modifiedAt - left.modifiedAt;
+        }),
+      }));
+    const totalEpisodes = seasons.reduce((sum, season) => sum + season.episodes.length, 0);
+    return {
+      showTitle: show.showTitle,
+      showKey: show.showKey,
+      seasons,
+      totalEpisodes,
+    };
+  });
+
+  shows.sort((left, right) => left.showTitle.localeCompare(right.showTitle, "ru"));
+  movies.sort((left, right) => right.modifiedAt - left.modifiedAt);
+
+  return { shows, movies };
+}
+
+
+function currentShowDownloadGroup(preview) {
+  const shouldShowEpisodes = state.currentOverrides.kind === "episode" || preview?.kind === "episode";
+  if (!shouldShowEpisodes) {
+    return null;
+  }
+
+  const targetTitle = preview?.show_title || preview?.title || "";
+  const targetKey = normalizeMediaKey(targetTitle);
+  if (!targetKey) {
+    return null;
+  }
+
+  const grouped = groupDownloads(state.downloads);
+  return grouped.shows.find((show) => show.showKey === targetKey) || null;
+}
+
+
+function renderSeasonSummary(showGroup, currentSeasonNumber, currentEpisodeNumber) {
+  return showGroup.seasons
+    .map((season) => {
+      const seasonLabel = season.seasonNumber != null ? `Season ${String(season.seasonNumber).padStart(2, "0")}` : "Season";
+      const episodeMarkup = season.episodes
+        .map((episode) => {
+          const isCurrent =
+            currentSeasonNumber != null &&
+            currentEpisodeNumber != null &&
+            season.seasonNumber === currentSeasonNumber &&
+            episode.episodeNumber === currentEpisodeNumber;
+          const chipLabel = episode.episodeTitle
+            ? `${episode.episodeCode || "Episode"} · ${episode.episodeTitle}`
+            : episode.episodeCode || episode.fileName;
+          return `<span class="episode-chip${isCurrent ? " is-current" : ""}">${escapeHtml(chipLabel)}</span>`;
+        })
+        .join("");
+
+      return `
+        <div class="season-block">
+          <div class="season-title">${escapeHtml(seasonLabel)}</div>
+          <div class="episode-chip-list">${episodeMarkup}</div>
+        </div>
+      `;
+    })
+    .join("");
 }
 
 
@@ -422,6 +583,11 @@ async function submitCurrentPage() {
       throw new Error("The current page did not return a valid prepared item.");
     }
 
+    if (selectedAudioLabel) {
+      item.audio_label = selectedAudioLabel;
+      item.selected_audio_label = selectedAudioLabel;
+    }
+
     applyAdvancedOverrides(item);
 
     if (resumable) {
@@ -450,6 +616,24 @@ async function submitCurrentPage() {
 async function stopJob(jobId) {
   try {
     await fetchWorkerJson(`/jobs/${jobId}/stop`, { method: "POST" });
+    await refreshWorkerState();
+    render();
+  } catch (error) {
+    window.alert(String(error?.message || error));
+  }
+}
+
+
+async function toggleQueuePaused() {
+  if (!state.workerOnline) {
+    return;
+  }
+
+  const paused = Boolean(state.workerRuntime?.queue?.paused);
+  const path = paused ? "/queue/resume" : "/queue/pause";
+
+  try {
+    await fetchWorkerJson(path, { method: "POST" });
     await refreshWorkerState();
     render();
   } catch (error) {
@@ -566,6 +750,40 @@ function renderCurrentPage() {
        </div>`;
   const overrideKind = state.currentOverrides.kind || "auto";
   const showOverride = overrideKind === "episode";
+  const showGroup = currentShowDownloadGroup(preview);
+  const currentSeasonNumber =
+    showOverride
+      ? normalizePositiveInteger(state.currentOverrides.seasonNumber)
+      : preview.season_number != null
+        ? Number(preview.season_number)
+        : null;
+  const currentEpisodeNumber =
+    showOverride
+      ? normalizePositiveInteger(state.currentOverrides.episodeNumber)
+      : preview.episode_number != null
+        ? Number(preview.episode_number)
+        : null;
+  const currentEpisodeDownloaded = Boolean(
+    showGroup?.seasons.some(
+      (season) =>
+        season.seasonNumber === currentSeasonNumber &&
+        season.episodes.some((episode) => episode.episodeNumber === currentEpisodeNumber)
+    )
+  );
+  const downloadedShowMarkup = showGroup
+    ? `
+        <div class="card download-summary">
+          <strong>Downloaded for this show</strong>
+          <div class="muted">
+            ${escapeHtml(showGroup.showTitle)} · ${showGroup.seasons.length} season(s) · ${showGroup.totalEpisodes} episode(s)
+            ${currentEpisodeDownloaded ? " · Current episode already downloaded" : ""}
+          </div>
+          <div class="season-list">
+            ${renderSeasonSummary(showGroup, currentSeasonNumber, currentEpisodeNumber)}
+          </div>
+        </div>
+      `
+    : "";
 
   container.innerHTML = `
     ${offlineNotice}
@@ -630,6 +848,7 @@ function renderCurrentPage() {
 
       ${manifestNotice}
       ${preparingNotice}
+      ${downloadedShowMarkup}
 
       ${
         resumable
@@ -740,19 +959,37 @@ function renderQueue() {
         .join("")
     : `<div class="notice"><strong>No jobs yet.</strong><div class="muted">Add something from Current Page.</div></div>`;
 
-  const downloadsMarkup = state.downloads.length
-    ? state.downloads
-        .slice(0, 10)
-        .map(
-          (entry) => `
-            <div class="download">
-              <div class="item-title">${escapeHtml(entry.name)}</div>
-              <div class="muted path">${escapeHtml(entry.relative_path || entry.path)}</div>
-              <div class="muted">${escapeHtml(entry.size)}</div>
-            </div>
-          `
-        )
-        .join("")
+  const groupedDownloads = groupDownloads(state.downloads);
+  const showDownloadsMarkup = groupedDownloads.shows
+    .map(
+      (show) => `
+        <div class="download-group">
+          <div class="item-title">${escapeHtml(show.showTitle)}</div>
+          <div class="muted">${show.seasons.length} season(s) · ${show.totalEpisodes} episode(s)</div>
+          <div class="season-list">
+            ${renderSeasonSummary(show, null, null)}
+          </div>
+        </div>
+      `
+    )
+    .join("");
+  const movieDownloadsMarkup = groupedDownloads.movies
+    .slice(0, 12)
+    .map(
+      (entry) => `
+        <div class="download">
+          <div class="item-title">${escapeHtml(entry.movieTitle)}</div>
+          <div class="muted path">${escapeHtml(entry.relativePath)}</div>
+          <div class="muted">${escapeHtml(entry.size)}</div>
+        </div>
+      `
+    )
+    .join("");
+  const downloadsMarkup = showDownloadsMarkup || movieDownloadsMarkup
+    ? `
+        ${showDownloadsMarkup}
+        ${movieDownloadsMarkup}
+      `
     : `<div class="notice"><strong>No completed files yet.</strong><div class="muted">Finished downloads will show up here.</div></div>`;
 
   container.innerHTML = `
@@ -777,6 +1014,17 @@ function render() {
     ? `Worker · online`
     : `Worker · offline`;
 
+  const queuePaused = Boolean(state.workerRuntime?.queue?.paused ?? true);
+  const maxConcurrent = Number(state.workerRuntime?.queue?.max_concurrent_downloads || 2);
+  const runningCount = Number(state.workerRuntime?.queue?.running || 0);
+  const queuedCount = Number(state.workerRuntime?.queue?.queued || 0);
+
+  elements.toggleQueueButton.textContent = queuePaused ? "Start Queue" : "Pause Queue";
+  elements.toggleQueueButton.disabled = !state.workerOnline;
+  elements.queueSectionCopy.textContent = queuePaused
+    ? `Queue is paused. No new downloads will start until you press Start Queue. It runs up to ${maxConcurrent} at a time.${runningCount ? ` ${runningCount} active.` : ""}${queuedCount ? ` ${queuedCount} waiting.` : ""}`
+    : `Queue is running up to ${maxConcurrent} downloads at a time. ${runningCount} active${queuedCount ? `, ${queuedCount} waiting.` : "."}`;
+
   elements.tabCurrent.classList.toggle("is-active", state.activeTabName === "current");
   elements.tabQueue.classList.toggle("is-active", state.activeTabName === "queue");
   elements.openSettingsButton.classList.toggle("is-active", state.activeTabName === "settings");
@@ -799,6 +1047,7 @@ async function refreshAll() {
 
 elements.tabCurrent.addEventListener("click", () => switchTab("current"));
 elements.tabQueue.addEventListener("click", () => switchTab("queue"));
+elements.toggleQueueButton.addEventListener("click", toggleQueuePaused);
 elements.refreshQueueButton.addEventListener("click", async () => {
   await refreshWorkerState();
   render();

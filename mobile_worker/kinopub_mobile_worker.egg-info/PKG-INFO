@@ -1,0 +1,60 @@
+Metadata-Version: 2.4
+Name: kinopub-mobile-worker
+Version: 0.1.0
+Summary: Standalone wired media worker for the Kinopub downloads library.
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+Requires-Dist: fastapi<1,>=0.115
+Requires-Dist: pydantic<3,>=2.8
+Requires-Dist: uvicorn<1,>=0.30
+Requires-Dist: websockets<16,>=13
+Requires-Dist: zeroconf<1,>=0.132
+Provides-Extra: dev
+Requires-Dist: pytest<9,>=8; extra == "dev"
+Requires-Dist: pytest-asyncio<1,>=0.24; extra == "dev"
+
+# Kinopub Mobile Worker
+
+Standalone Python worker that exposes the existing `downloads/` folder as a browseable media library and on-demand HLS stream source for the wired iPhone app.
+
+## Install
+
+```bash
+cd /Users/godbrigero/Downloads/kinopub-download/mobile_worker
+python3 -m pip install -e ".[dev]"
+```
+
+## Run
+
+```bash
+cd /Users/godbrigero/Downloads/kinopub-download/mobile_worker
+python3 -m mobile_worker.main serve
+```
+
+The worker serves HTTP on port `8877` by default and watches for the iPhone app's `_kinopub-phone._tcp` Bonjour service over the wired development link.
+
+## API
+
+- `GET /health`
+- `GET /library/tree`
+- `GET /library/items/{item_id}`
+- `POST /sessions`
+- `GET /sessions/{session_id}/master.m3u8`
+- `GET /sessions/{session_id}/segments/{segment_name}`
+
+## Raspberry Pi Mode
+
+If the Python worker runs on a Raspberry Pi connected to the iPhone over a Lightning USB cable, use Pi mode instead of the Mac control-channel flow:
+
+```bash
+cd /Users/godbrigero/Downloads/kinopub-download/mobile_worker
+python3 run_on_raspberry_pi.py
+```
+
+Or directly:
+
+```bash
+python3 -m mobile_worker.main serve --pi-mode
+```
+
+Pi mode disables the outbound Bonjour/WebSocket callback and expects the iPhone app to connect directly to the worker host over the cable-backed USB network.

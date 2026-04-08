@@ -10,6 +10,7 @@ import shutil
 import sys
 import time
 import urllib.parse
+import urllib.request
 import zipfile
 from collections import deque
 from dataclasses import dataclass, field
@@ -36,6 +37,7 @@ DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8766
 DEFAULT_TIMEOUT_MS = 180_000
 DEFAULT_DOWNLOAD_ATTEMPTS = 2
+DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2
 
 SAFE_REQUEST_HEADER_NAMES = {
     "accept",
@@ -57,6 +59,8 @@ FFMPEG_TIME_PATTERN = re.compile(r"\btime=(\d+:\d+:\d+(?:\.\d+)?)")
 FFMPEG_SPEED_PATTERN = re.compile(r"\bspeed=\s*([0-9.]+x)")
 ITEM_PAGE_PATTERN = re.compile(r"/item/(?:view|play)/(\d+)", re.IGNORECASE)
 ITEM_EPISODE_PATTERN = re.compile(r"/item/(?:view|play)/\d+/s(\d+)e(\d+)", re.IGNORECASE)
+HLS_MEDIA_LINE_PATTERN = re.compile(r"^#EXT-X-MEDIA:(.+)$", re.IGNORECASE)
+HLS_ATTRIBUTE_PATTERN = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]+)')
 
 
 class WorkerConfig(BaseModel):
@@ -314,6 +318,99 @@ def build_headers_block(headers: dict[str, str]) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
+def normalize_audio_label(value: str | None) -> str:
+    text = clean_text(value).lower()
+    text = re.sub(r"\[(.*?)\]", r" \1 ", text)
+    text = re.sub(r"[^0-9a-zа-яё]+", " ", text, flags=re.IGNORECASE)
+    text = re.sub(r"\b(aac|ac3|eac3|mp3|opus)\b", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def parse_hls_media_attributes(line: str) -> dict[str, str]:
+    match = HLS_MEDIA_LINE_PATTERN.match(line.strip())
+    if not match:
+        return {}
+
+    attributes: dict[str, str] = {}
+    for key, value in HLS_ATTRIBUTE_PATTERN.findall(match.group(1)):
+        cleaned = value[1:-1] if value.startswith('"') and value.endswith('"') else value
+        attributes[key.upper()] = cleaned
+    return attributes
+
+
+def fetch_manifest_text(url: str, headers: dict[str, str]) -> str | None:
+    request = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(request, timeout=15) as response:
+            payload = response.read()
+    except Exception:
+        return None
+    try:
+        return payload.decode("utf-8")
+    except UnicodeDecodeError:
+        return payload.decode("utf-8", errors="replace")
+
+
+def resolve_manifest_audio_stream_index(
+    manifest_url: str,
+    page_url: str,
+    observed_headers: dict[str, str],
+    selected_audio_label: str | None,
+    fallback_index: int | None,
+) -> int | None:
+    normalized_target = normalize_audio_label(selected_audio_label)
+    if not normalized_target:
+        return fallback_index
+
+    headers = build_request_headers(page_url, observed_headers)
+    manifest_text = fetch_manifest_text(manifest_url, headers)
+    if not manifest_text:
+        return fallback_index
+
+    audio_entries: list[dict[str, Any]] = []
+    for line in manifest_text.splitlines():
+        attributes = parse_hls_media_attributes(line)
+        if not attributes or attributes.get("TYPE", "").upper() != "AUDIO":
+            continue
+        name = clean_text(attributes.get("NAME"))
+        language = clean_text(attributes.get("LANGUAGE"))
+        combined = " ".join(part for part in (name, language) if part).strip()
+        normalized_name = normalize_audio_label(name)
+        normalized_combined = normalize_audio_label(combined)
+        score = 0
+        if normalized_name and normalized_name == normalized_target:
+            score += 1000
+        if normalized_combined and normalized_combined == normalized_target:
+            score += 1000
+        if normalized_name and normalized_target in normalized_name:
+            score += 700
+        if normalized_combined and normalized_target in normalized_combined:
+            score += 700
+        if normalized_name and normalized_name in normalized_target:
+            score += 500
+        if normalized_combined and normalized_combined in normalized_target:
+            score += 500
+
+        for token in ("original", "оригинал", "english", "eng", "англ", "англий", "russian", "рус", "украин", "ukrain"):
+            if token in normalized_target and token in normalized_combined:
+                score += 80
+
+        audio_entries.append(
+            {
+                "index": len(audio_entries),
+                "score": score,
+            }
+        )
+
+    if not audio_entries:
+        return fallback_index
+
+    audio_entries.sort(key=lambda entry: entry["score"], reverse=True)
+    if audio_entries[0]["score"] <= 0:
+        return fallback_index
+    return int(audio_entries[0]["index"])
+
+
 def build_ffmpeg_args(
     manifest_url: str,
     output_path: Path,
@@ -530,8 +627,27 @@ class WorkerManager:
         self.jobs: dict[str, JobState] = {}
         self.ui_clients: set[WebSocket] = set()
         self.started_at = time.time()
+        self.queue_paused = True
+        self.max_concurrent_downloads = DEFAULT_MAX_CONCURRENT_DOWNLOADS
+        self.dispatch_lock = asyncio.Lock()
         DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         DEFAULT_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+
+    def running_item_count(self) -> int:
+        return sum(
+            1
+            for job in self.jobs.values()
+            for item in job.items
+            if item.task is not None and not item.task.done()
+        )
+
+    def queued_item_count(self) -> int:
+        return sum(
+            1
+            for job in self.jobs.values()
+            for item in job.items
+            if item.status == "queued" and (item.task is None or item.task.done())
+        )
 
     def runtime_payload(self) -> dict[str, Any]:
         active_jobs = [job for job in self.jobs.values() if job.status not in {"completed", "failed", "stopped"}]
@@ -547,6 +663,12 @@ class WorkerManager:
                 "port": self.config.port,
                 "started_at": self.started_at,
                 "downloads_dir": str(DEFAULT_OUTPUT_DIR),
+            },
+            "queue": {
+                "paused": self.queue_paused,
+                "running": self.running_item_count(),
+                "queued": self.queued_item_count(),
+                "max_concurrent_downloads": self.max_concurrent_downloads,
             },
             "jobs": {
                 "total": len(self.jobs),
@@ -615,14 +737,22 @@ class WorkerManager:
             for key, value in (request.request_headers or {}).items()
             if clean_text(key) and clean_text(value)
         }
+        selected_audio_label = clean_text(request.audio_label) or None
+        resolved_audio_index = resolve_manifest_audio_stream_index(
+            manifest_url=manifest_url,
+            page_url=request.page,
+            observed_headers=request_headers,
+            selected_audio_label=selected_audio_label,
+            fallback_index=request.selected_audio_index,
+        )
 
         return PreparedDownload(
             manifest_url=manifest_url,
             request_headers=request_headers,
             page_url=request.page,
             output_path=output_path,
-            selected_audio_index=request.selected_audio_index,
-            selected_audio_label=clean_text(request.audio_label) or None,
+            selected_audio_index=resolved_audio_index,
+            selected_audio_label=selected_audio_label,
             metadata=self.metadata_from_request(request),
         )
 
@@ -763,10 +893,44 @@ class WorkerManager:
         errors = unique_strings(item.error for item in job.items if item.error)
         job.error = "; ".join(errors) if errors else None
 
+    def refresh_all_job_states(self) -> None:
+        for job in self.jobs.values():
+            self.refresh_job_state(job)
+
     def schedule_item(self, job: JobState, item: JobItemState) -> None:
         if item.task is not None and not item.task.done():
             return
         item.task = asyncio.create_task(self.run_item_download(job, item), name=f"download-item-{item.id}")
+
+    def next_queued_item(self) -> tuple[JobState, JobItemState] | None:
+        ordered_jobs = sorted(self.jobs.values(), key=lambda entry: entry.created_at)
+        for job in ordered_jobs:
+            if job.stop_requested or job.status in {"completed", "failed", "stopped"}:
+                continue
+            for item in job.items:
+                if item.status != "queued":
+                    continue
+                if item.task is not None and not item.task.done():
+                    continue
+                return job, item
+        return None
+
+    async def dispatch_queue(self) -> None:
+        async with self.dispatch_lock:
+            if self.queue_paused:
+                self.refresh_all_job_states()
+                return
+
+            while self.running_item_count() < self.max_concurrent_downloads:
+                next_entry = self.next_queued_item()
+                if next_entry is None:
+                    break
+                job, item = next_entry
+                self.schedule_item(job, item)
+                self.log_event(job, f"Started from queue: {item.display_label}", item=item)
+                self.refresh_job_state(job)
+
+            self.refresh_all_job_states()
 
     async def create_job(self, request: CreateJobRequest) -> JobState:
         if request.timeout <= 0:
@@ -792,9 +956,8 @@ class WorkerManager:
         )
         self.jobs[job.id] = job
         self.log_event(job, f"Queued {len(job.items)} item(s).")
-        for item in job.items:
-            self.schedule_item(job, item)
         self.refresh_job_state(job)
+        await self.dispatch_queue()
         await self.broadcast_snapshot()
         return job
 
@@ -815,8 +978,21 @@ class WorkerManager:
                 item.status = "stopped"
                 item.error = "Stopped by user."
         self.refresh_job_state(job)
+        await self.dispatch_queue()
         await self.broadcast_snapshot()
         return job
+
+    async def pause_queue(self) -> dict[str, Any]:
+        self.queue_paused = True
+        self.refresh_all_job_states()
+        await self.broadcast_snapshot()
+        return self.runtime_payload()
+
+    async def resume_queue(self) -> dict[str, Any]:
+        self.queue_paused = False
+        await self.dispatch_queue()
+        await self.broadcast_snapshot()
+        return self.runtime_payload()
 
     async def resume_item(self, job_id: str, item_id: str, payload: PreparedItemRequest) -> JobState:
         job = self.jobs.get(job_id)
@@ -855,8 +1031,8 @@ class WorkerManager:
         job.stop_requested = False
         job.finished_at = None
         self.log_event(job, f"Resumed {item.display_label} from the current Kino.pub page.", item=item)
-        self.schedule_item(job, item)
         self.refresh_job_state(job)
+        await self.dispatch_queue()
         await self.broadcast_snapshot()
         return job
 
@@ -913,6 +1089,7 @@ class WorkerManager:
         finally:
             item.task = None
             self.refresh_job_state(job)
+            await self.dispatch_queue()
             await self.broadcast_snapshot()
 
     async def run_download_attempt(self, job: JobState, item: JobItemState, attempt: int) -> None:
@@ -1004,6 +1181,18 @@ async def health() -> dict[str, Any]:
 @APP.get("/runtime")
 async def runtime() -> dict[str, Any]:
     return MANAGER.runtime_payload()
+
+
+@APP.post("/queue/pause")
+async def pause_queue() -> dict[str, Any]:
+    runtime_payload = await MANAGER.pause_queue()
+    return {"runtime": runtime_payload}
+
+
+@APP.post("/queue/resume")
+async def resume_queue() -> dict[str, Any]:
+    runtime_payload = await MANAGER.resume_queue()
+    return {"runtime": runtime_payload}
 
 
 @APP.get("/jobs")

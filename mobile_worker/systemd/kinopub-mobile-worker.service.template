@@ -1,0 +1,16 @@
+[Unit]
+Description=Kinopub Mobile Worker
+After=network-online.target kinopub-hotspot.service hostapd.service dnsmasq.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__USER__
+WorkingDirectory=__WORKDIR__
+Environment=PYTHONUNBUFFERED=1
+ExecStart=__EXECSTART__
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

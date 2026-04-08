@@ -1,0 +1,9 @@
+fastapi<1,>=0.115
+pydantic<3,>=2.8
+uvicorn<1,>=0.30
+websockets<16,>=13
+zeroconf<1,>=0.132
+
+[dev]
+pytest<9,>=8
+pytest-asyncio<1,>=0.24

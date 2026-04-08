@@ -1,0 +1,2 @@
+[console_scripts]
+kinopub-mobile-worker = mobile_worker.main:main

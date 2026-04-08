@@ -29,9 +29,12 @@
         <div class="section-head">
           <div>
             <div class="section-title">Queue</div>
-            <div class="section-copy">Live worker state and finished downloads.</div>
+            <div id="queueSectionCopy" class="section-copy">Live worker state and finished downloads.</div>
           </div>
-          <button id="refreshQueueButton" class="button ghost small" type="button">Refresh</button>
+          <div class="inline-actions">
+            <button id="toggleQueueButton" class="button primary small" type="button">Start Queue</button>
+            <button id="refreshQueueButton" class="button ghost small" type="button">Refresh</button>
+          </div>
         </div>
         <div id="queueContent" class="stack"></div>
       </section>

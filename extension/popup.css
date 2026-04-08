@@ -316,7 +316,9 @@ body {
 }
 
 .job,
-.download {
+.download,
+.download-group,
+.download-summary {
   background: rgba(255, 255, 255, 0.92);
   border: 1px solid rgba(24, 27, 32, 0.1);
   border-radius: 18px;
@@ -396,4 +398,51 @@ body {
 .settings-card {
   display: grid;
   gap: 14px;
+}
+
+.season-list {
+  display: grid;
+  gap: 10px;
+}
+
+.season-block {
+  display: grid;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid rgba(24, 27, 32, 0.08);
+}
+
+.season-block:first-child {
+  padding-top: 0;
+  border-top: 0;
+}
+
+.season-title {
+  font-size: 12px;
+  font-weight: 800;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #6e757f;
+}
+
+.episode-chip-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.episode-chip {
+  display: inline-flex;
+  align-items: center;
+  border-radius: 999px;
+  padding: 5px 9px;
+  background: rgba(24, 27, 32, 0.06);
+  color: #505761;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.episode-chip.is-current {
+  background: rgba(68, 82, 102, 0.14);
+  color: #445266;
 }

@@ -1,0 +1,264 @@
+from __future__ import annotations
+
+import asyncio
+import platform
+import shutil
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from uuid import uuid4
+
+from .library import MediaEntry
+
+
+def _encoder_args(codec: str) -> list[str]:
+    if codec == "h264_videotoolbox":
+        return [
+            "-c:v",
+            "h264_videotoolbox",
+            "-b:v",
+            "3500k",
+            "-maxrate",
+            "4000k",
+            "-bufsize",
+            "8000k",
+        ]
+    return [
+        "-c:v",
+        "libx264",
+        "-preset",
+        "ultrafast",
+        "-crf",
+        "23",
+        "-tune",
+        "zerolatency",
+    ]
+
+
+def _preferred_codecs() -> list[str]:
+    if platform.system() == "Darwin":
+        return ["h264_videotoolbox", "libx264"]
+    return ["libx264"]
+
+
+@dataclass(slots=True)
+class HlsSession:
+    session_id: str
+    item: MediaEntry
+    session_dir: Path
+    created_at: float = field(default_factory=time.time)
+    last_access_at: float = field(default_factory=time.time)
+    buffered_segment_count: int = 0
+    encoder: str | None = None
+    ready: bool = False
+    error: str | None = None
+    task: asyncio.Task[None] | None = None
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+
+    @property
+    def master_playlist_path(self) -> Path:
+        return self.session_dir / "master.m3u8"
+
+    @property
+    def media_playlist_path(self) -> Path:
+        return self.session_dir / "media.m3u8"
+
+    def touch(self) -> None:
+        self.last_access_at = time.time()
+
+
+class SessionManager:
+    def __init__(self, runtime_dir: Path, session_ttl_seconds: int, session_limit: int) -> None:
+        self.runtime_dir = runtime_dir
+        self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.session_ttl_seconds = session_ttl_seconds
+        self.session_limit = session_limit
+        self._lock = asyncio.Lock()
+        self._sessions: dict[str, HlsSession] = {}
+        self._session_ids_by_item_id: dict[str, str] = {}
+
+    def _write_master_playlist(self, session: HlsSession) -> None:
+        session.session_dir.mkdir(parents=True, exist_ok=True)
+        session.master_playlist_path.write_text(
+            "#EXTM3U\n"
+            "#EXT-X-VERSION:3\n"
+            '#EXT-X-STREAM-INF:BANDWIDTH=4000000,AVERAGE-BANDWIDTH=3000000,RESOLUTION=1280x720,CODECS="avc1.64001F,mp4a.40.2"\n'
+            "segments/media.m3u8\n",
+            encoding="utf-8",
+        )
+
+    async def _run_ffmpeg(self, session: HlsSession, codec: str) -> None:
+        segment_pattern = session.session_dir / "segment_%05d.ts"
+        args = [
+            "ffmpeg",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-i",
+            str(session.item.absolute_path),
+            "-vf",
+            "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease",
+            "-pix_fmt",
+            "yuv420p",
+            *_encoder_args(codec),
+            "-c:a",
+            "aac",
+            "-b:a",
+            "128k",
+            "-ac",
+            "2",
+            "-sn",
+            "-f",
+            "hls",
+            "-hls_time",
+            "6",
+            "-hls_list_size",
+            "0",
+            "-hls_segment_type",
+            "mpegts",
+            "-hls_flags",
+            "independent_segments",
+            "-hls_segment_filename",
+            str(segment_pattern),
+            str(session.media_playlist_path),
+        ]
+        process = await asyncio.create_subprocess_exec(
+            *args,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        try:
+            while True:
+                await asyncio.sleep(0.5)
+                segment_count = len(list(session.session_dir.glob("segment_*.ts")))
+                session.buffered_segment_count = segment_count
+                if session.media_playlist_path.exists() and segment_count >= 1:
+                    session.ready = True
+                    session.encoder = codec
+                    session.ready_event.set()
+
+                if process.returncode is not None:
+                    break
+
+                if process.stderr is not None and process.stderr.at_eof():
+                    await process.wait()
+        except asyncio.CancelledError:
+            if process.returncode is None:
+                process.terminate()
+                try:
+                    await asyncio.wait_for(process.wait(), timeout=3)
+                except asyncio.TimeoutError:
+                    process.kill()
+                    await process.wait()
+            raise
+
+        return_code = await process.wait()
+        if return_code != 0:
+            stderr_text = ""
+            if process.stderr is not None:
+                stderr_output = await process.stderr.read()
+                stderr_text = stderr_output.decode("utf-8", errors="replace").strip()
+            raise RuntimeError(stderr_text or f"ffmpeg exited with code {return_code}")
+
+        session.buffered_segment_count = len(list(session.session_dir.glob("segment_*.ts")))
+        session.ready = session.media_playlist_path.exists() and session.buffered_segment_count >= 1
+        if session.ready:
+            session.encoder = codec
+            session.ready_event.set()
+
+    async def _encode_with_fallback(self, session: HlsSession) -> None:
+        codecs = _preferred_codecs()
+        last_error: Exception | None = None
+
+        for index, codec in enumerate(codecs):
+            try:
+                await self._run_ffmpeg(session, codec)
+                session.error = None
+                return
+            except Exception as exc:  # pragma: no cover - exercised in integration tests
+                last_error = exc
+                if index == len(codecs) - 1:
+                    break
+                shutil.rmtree(session.session_dir, ignore_errors=True)
+                self._write_master_playlist(session)
+
+        session.error = str(last_error) if last_error is not None else "Unknown encoding failure"
+        session.ready_event.set()
+
+    async def create_session(self, item: MediaEntry) -> HlsSession:
+        async with self._lock:
+            await self.cleanup()
+            existing_session_id = self._session_ids_by_item_id.get(item.item_id)
+            if existing_session_id is not None:
+                existing_session = self._sessions.get(existing_session_id)
+                if existing_session is not None:
+                    existing_session.touch()
+                    if existing_session.ready:
+                        return existing_session
+                    pending_session = existing_session
+                else:
+                    self._session_ids_by_item_id.pop(item.item_id, None)
+                    pending_session = None
+            else:
+                pending_session = None
+
+            if pending_session is not None:
+                session = pending_session
+            else:
+                session_id = uuid4().hex
+                session_dir = self.runtime_dir / session_id
+                session = HlsSession(session_id=session_id, item=item, session_dir=session_dir)
+                self._write_master_playlist(session)
+                session.task = asyncio.create_task(self._encode_with_fallback(session))
+                self._sessions[session_id] = session
+                self._session_ids_by_item_id[item.item_id] = session_id
+        await asyncio.wait_for(session.ready_event.wait(), timeout=90)
+        if not session.ready:
+            raise RuntimeError(session.error or "Session did not become ready.")
+        return session
+
+    async def cleanup(self) -> None:
+        now = time.time()
+        stale_ids: list[str] = []
+
+        for session_id, session in self._sessions.items():
+            if now - session.last_access_at > self.session_ttl_seconds:
+                stale_ids.append(session_id)
+
+        overflow = max(0, len(self._sessions) - self.session_limit)
+        if overflow > 0:
+            ordered = sorted(self._sessions.values(), key=lambda candidate: candidate.last_access_at)
+            stale_ids.extend(session.session_id for session in ordered[:overflow])
+
+        for session_id in dict.fromkeys(stale_ids):
+            session = self._sessions.pop(session_id, None)
+            if session is None:
+                continue
+            self._session_ids_by_item_id.pop(session.item.item_id, None)
+            if session.task and not session.task.done():
+                session.task.cancel()
+                try:
+                    await session.task
+                except asyncio.CancelledError:
+                    pass
+            shutil.rmtree(session.session_dir, ignore_errors=True)
+
+    def get_session(self, session_id: str) -> HlsSession:
+        session = self._sessions.get(session_id)
+        if session is None:
+            raise KeyError(session_id)
+        session.touch()
+        return session
+
+    def session_response(self, session: HlsSession, base_url: str) -> dict[str, Any]:
+        session.touch()
+        return {
+            "session_id": session.session_id,
+            "playlist_url": f"{base_url}/sessions/{session.session_id}/master.m3u8",
+            "ready": session.ready,
+            "buffered_segment_count": session.buffered_segment_count,
+            "encoder": session.encoder,
+        }

@@ -1,0 +1,6 @@
+interface=__INTERFACE__
+bind-interfaces
+port=0
+dhcp-range=__DHCP_START__,__DHCP_END__,__NETMASK__,24h
+dhcp-option=3,__GATEWAY__
+dhcp-option=6,__GATEWAY__

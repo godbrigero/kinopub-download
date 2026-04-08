@@ -52,18 +52,27 @@ If the worker is running correctly, the extension will show `Worker · online`.
 
 Preparing usually takes about 5 seconds.
 
-Keep the popup open until the item appears in `Queue`. After that, you can close the popup and the download will continue in the worker.
+Keep the popup open until the item appears in `Queue`. After that, you can close the popup and the download will stay queued in the worker.
 
 ## 5. Check Progress
 
 Open the extension and go to the `Queue` tab.
 
+The queue is paused by default.
+
+When you are ready, press `Start Queue`.
+
+The worker will then download up to 2 items at a time.
+
 There you can:
 
 - see running downloads
 - see progress bars
+- start or pause the queue
 - stop a job
 - see completed files
+
+Pausing the queue stops new downloads from starting. It does not interrupt the ones that are already running.
 
 ## 6. If A Download Needs To Be Resumed
 

@@ -1,0 +1,14 @@
+[Unit]
+Description=Kinopub Pi Hotspot Interface
+After=network-pre.target
+Before=hostapd.service dnsmasq.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '__EXECSTART__'
+ExecStop=/bin/sh -c '__EXECSTOP__'
+
+[Install]
+WantedBy=multi-user.target
