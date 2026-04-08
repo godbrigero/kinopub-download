@@ -512,12 +512,12 @@ class RaspberryPiDeployer:
                 [
                     "#!/bin/sh",
                     "set -eux",
+                    "systemctl restart kinopub-mobile-worker.service",
                     "if systemctl list-unit-files | grep -q '^NetworkManager.service'; then systemctl restart NetworkManager || true; fi",
                     "systemctl restart avahi-daemon.service",
                     "systemctl restart kinopub-hotspot.service",
-                    "systemctl restart dnsmasq.service",
-                    "systemctl restart hostapd.service",
-                    "systemctl restart kinopub-mobile-worker.service",
+                    "systemctl restart dnsmasq.service || true",
+                    "systemctl restart hostapd.service || true",
                     "systemctl --no-pager --full status kinopub-hotspot.service hostapd.service dnsmasq.service kinopub-mobile-worker.service",
                     "",
                 ]

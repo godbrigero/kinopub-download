@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .runtime_cleanup import CleanupReport, path_size_bytes
+
 from .library import MediaEntry
 
 ASSET_PIPELINE_VERSION = "v2"
@@ -63,11 +65,14 @@ class VodAsset:
 
 
 class VodAssetManager:
-    def __init__(self, runtime_dir: Path) -> None:
+    def __init__(self, runtime_dir: Path, *, ttl_seconds: int, max_bytes: int) -> None:
         self.runtime_dir = runtime_dir
         self.runtime_dir.mkdir(parents=True, exist_ok=True)
+        self.ttl_seconds = ttl_seconds
+        self.max_bytes = max_bytes
         self._lock = asyncio.Lock()
         self._assets: dict[str, VodAsset] = {}
+        self.last_cleanup_report = CleanupReport(scope="mobile-worker-vod").finish()
 
     def _asset_paths(self, asset_id: str) -> tuple[Path, Path]:
         asset_dir = self.runtime_dir / asset_id.replace(":", "_")
@@ -78,8 +83,11 @@ class VodAssetManager:
         payload = {
             "asset_id": asset.asset_id,
             "item_id": asset.item.item_id,
+            "source_path": str(asset.item.absolute_path),
             "relative_path": asset.item.relative_path,
             "source_signature": asset.source_signature,
+            "created_at": asset.created_at,
+            "last_access_at": asset.last_access_at,
             "ready": asset.ready,
             "cached_on_pi": asset.cached_on_pi,
             "bytes_ready": asset.bytes_ready,
@@ -114,8 +122,10 @@ class VodAssetManager:
             source_signature=source_signature,
             asset_dir=asset_dir,
             output_path=output_path,
-            ready=True,
-            cached_on_pi=True,
+            created_at=float(metadata.get("created_at") or time.time()),
+            last_access_at=float(metadata.get("last_access_at") or time.time()),
+            ready=bool(metadata.get("ready")),
+            cached_on_pi=bool(metadata.get("cached_on_pi")),
             encoder=metadata.get("encoder"),
             error=metadata.get("error"),
         )
@@ -125,6 +135,48 @@ class VodAssetManager:
             asset.cached_on_pi = True
             asset.content_length = asset.bytes_ready
             asset.ready_event.set()
+        return asset
+
+    def _load_metadata_by_asset_id(self, asset_id: str) -> tuple[dict[str, Any], Path, Path]:
+        asset_dir, output_path = self._asset_paths(asset_id)
+        metadata_path = asset_dir / "metadata.json"
+        if not metadata_path.exists():
+            raise KeyError(asset_id)
+        try:
+            payload = json.loads(metadata_path.read_text("utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            raise KeyError(asset_id) from exc
+        if not isinstance(payload, dict):
+            raise KeyError(asset_id)
+        return payload, asset_dir, output_path
+
+    def _load_asset_by_id(self, asset_id: str) -> VodAsset:
+        metadata, asset_dir, output_path = self._load_metadata_by_asset_id(asset_id)
+        item = MediaEntry(
+            item_id=str(metadata.get("item_id") or asset_id),
+            absolute_path=Path(str(metadata.get("source_path") or output_path)),
+            relative_path=str(metadata.get("relative_path") or output_path.name),
+            display_name=Path(str(metadata.get("relative_path") or output_path.stem)).stem,
+        )
+        asset = VodAsset(
+            asset_id=asset_id,
+            item=item,
+            source_signature=str(metadata.get("source_signature") or ""),
+            asset_dir=asset_dir,
+            output_path=output_path,
+            created_at=float(metadata.get("created_at") or time.time()),
+            last_access_at=float(metadata.get("last_access_at") or time.time()),
+            ready=bool(metadata.get("ready")) and output_path.exists(),
+            cached_on_pi=bool(metadata.get("cached_on_pi")) and output_path.exists(),
+            bytes_ready=int(metadata.get("bytes_ready") or 0),
+            content_length=metadata.get("content_length"),
+            encoder=metadata.get("encoder"),
+            error=metadata.get("error"),
+        )
+        asset.refresh_file_state()
+        if asset.ready and asset.bytes_ready > 0:
+            asset.ready_event.set()
+        self._assets[asset_id] = asset
         return asset
 
     def _copy_args(self, asset: VodAsset) -> list[str]:
@@ -216,6 +268,7 @@ class VodAssetManager:
 
     async def create_asset(self, item: MediaEntry, initial_wait_seconds: float = 8.0) -> VodAsset:
         async with self._lock:
+            await self.cleanup()
             asset_id = asset_id_for(item)
             existing = self._assets.get(asset_id)
             if existing is None:
@@ -241,6 +294,7 @@ class VodAssetManager:
             else:
                 asset = existing
                 asset.touch()
+                self._write_metadata(asset)
 
         if not asset.ready and asset.task is not None:
             try:
@@ -256,25 +310,97 @@ class VodAssetManager:
     def get_asset(self, asset_id: str) -> VodAsset:
         asset = self._assets.get(asset_id)
         if asset is None:
-            raise KeyError(asset_id)
+            asset = self._load_asset_by_id(asset_id)
         asset.touch()
         asset.refresh_file_state()
+        self._write_metadata(asset)
         return asset
+
+    async def cleanup(self) -> None:
+        report = CleanupReport(scope="mobile-worker-vod")
+        now = time.time()
+
+        active_assets: set[str] = set()
+        for asset_id, asset in list(self._assets.items()):
+            if asset.task is not None and not asset.task.done():
+                active_assets.add(asset_id)
+                continue
+            if (now - asset.last_access_at) > self.ttl_seconds:
+                bytes_before = path_size_bytes(asset.asset_dir)
+                shutil.rmtree(asset.asset_dir, ignore_errors=True)
+                self._assets.pop(asset_id, None)
+                if bytes_before > 0:
+                    report.add_deleted(asset.asset_dir, kind="vod-asset", bytes_before=bytes_before)
+
+        for asset_dir in sorted(path for path in self.runtime_dir.iterdir() if path.is_dir()):
+            metadata_path = asset_dir / "metadata.json"
+            asset_id = asset_dir.name.replace("_", ":", 1) if asset_dir.name.startswith("vod_") else None
+            try:
+                payload = json.loads(metadata_path.read_text("utf-8")) if metadata_path.exists() else {}
+            except (OSError, json.JSONDecodeError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            asset_id = str(payload.get("asset_id") or asset_id or asset_dir.name)
+            if asset_id in active_assets:
+                continue
+            last_access_at = float(payload.get("last_access_at") or asset_dir.stat().st_mtime)
+            if (now - last_access_at) <= self.ttl_seconds:
+                continue
+            bytes_before = path_size_bytes(asset_dir)
+            shutil.rmtree(asset_dir, ignore_errors=True)
+            self._assets.pop(asset_id, None)
+            if bytes_before > 0:
+                report.add_deleted(asset_dir, kind="stale-vod-asset", bytes_before=bytes_before)
+
+        retained: list[tuple[float, int, str, Path]] = []
+        total_bytes = 0
+        for asset_dir in sorted(path for path in self.runtime_dir.iterdir() if path.is_dir()):
+            metadata_path = asset_dir / "metadata.json"
+            try:
+                payload = json.loads(metadata_path.read_text("utf-8")) if metadata_path.exists() else {}
+            except (OSError, json.JSONDecodeError):
+                payload = {}
+            if not isinstance(payload, dict):
+                payload = {}
+            asset_id = str(payload.get("asset_id") or asset_dir.name)
+            if asset_id in active_assets:
+                total_bytes += path_size_bytes(asset_dir)
+                continue
+            last_access_at = float(payload.get("last_access_at") or asset_dir.stat().st_mtime)
+            bytes_before = path_size_bytes(asset_dir)
+            total_bytes += bytes_before
+            retained.append((last_access_at, bytes_before, asset_id, asset_dir))
+
+        if self.max_bytes > 0 and total_bytes > self.max_bytes:
+            retained.sort(key=lambda item: item[0])
+            for _, bytes_before, asset_id, asset_dir in retained:
+                if total_bytes <= self.max_bytes:
+                    break
+                shutil.rmtree(asset_dir, ignore_errors=True)
+                self._assets.pop(asset_id, None)
+                total_bytes -= bytes_before
+                if bytes_before > 0:
+                    report.add_deleted(asset_dir, kind="budget-vod-asset", bytes_before=bytes_before)
+
+        self.last_cleanup_report = report.finish()
 
     async def refresh_or_load_asset(self, asset_id: str, item_lookup: callable | None = None) -> VodAsset:
         asset = self._assets.get(asset_id)
         if asset is not None:
             asset.touch()
             asset.refresh_file_state()
+            self._write_metadata(asset)
             return asset
         if item_lookup is None:
-            raise KeyError(asset_id)
+            return self.get_asset(asset_id)
         item = item_lookup(asset_id)
         return await self.create_asset(item, initial_wait_seconds=0)
 
     def asset_response(self, asset: VodAsset, base_url: str) -> dict[str, Any]:
         asset.touch()
         asset.refresh_file_state()
+        self._write_metadata(asset)
         return {
             "asset_id": asset.asset_id,
             "stream_url": f"{base_url}/vod/assets/{asset.asset_id}",
@@ -285,4 +411,14 @@ class VodAssetManager:
             "content_length": asset.content_length,
             "encoder": asset.encoder,
             "error": asset.error,
+        }
+
+    def storage_stats(self) -> dict[str, Any]:
+        return {
+            "path": str(self.runtime_dir),
+            "asset_count": len([path for path in self.runtime_dir.iterdir() if path.is_dir()]) if self.runtime_dir.exists() else 0,
+            "bytes": path_size_bytes(self.runtime_dir),
+            "ttl_seconds": self.ttl_seconds,
+            "max_bytes": self.max_bytes,
+            "last_cleanup": self.last_cleanup_report.to_payload(),
         }

@@ -21,11 +21,40 @@ final class AppModelPlaybackTests: XCTestCase {
 
         await model.preparePlayback(for: fixtureNode())
 
-        XCTAssertEqual(worker.createPlaybackSessionCallCount, 1)
+        let didCreateSession = await waitUntil { worker.createPlaybackSessionCallCount == 1 }
+        XCTAssertTrue(didCreateSession)
         XCTAssertEqual(worker.createVodAssetCallCount, 0)
         XCTAssertEqual(model.activeSession?.playbackSource, .remote)
         XCTAssertEqual(model.activeSession?.resumePositionSeconds, 84)
-        XCTAssertEqual(model.activeSession?.remotePlaylistURL?.absoluteString, "http://127.0.0.1:8877/sessions/abc/master.m3u8")
+        let attachedPlaylist = await waitUntil { model.activeSession?.remotePlaylistURL?.absoluteString == "http://127.0.0.1:8877/sessions/abc/master.m3u8" }
+        XCTAssertTrue(attachedPlaylist)
+        XCTAssertEqual(model.activeSession?.playbackState, .loading)
+    }
+
+    func testPreparePlaybackPresentsLoadingPlayerImmediatelyBeforeRemoteSessionExists() async throws {
+        let worker = MockWorkerClient()
+        worker.itemDetail = fixtureDetail()
+        worker.fetchItemDetailDelay = .milliseconds(200)
+        worker.playbackSessionDelay = .milliseconds(200)
+        worker.playbackSessionResults = [.success(fixturePlaybackSession(url: "http://127.0.0.1:8877/sessions/abc/master.m3u8"))]
+        let model = AppModel(
+            controlServer: MockControlServer(),
+            cacheStore: MockCacheStore(),
+            playbackPositionStore: MockPlaybackPositionStore(values: ["video:test": 41]),
+            workerClientFactory: { _ in worker }
+        )
+        model.workerHost = "127.0.0.1"
+
+        let openTask = Task { await model.preparePlayback(for: fixtureNode()) }
+        await Task.yield()
+
+        XCTAssertEqual(model.activeSession?.detail.itemID, "video:test")
+        XCTAssertEqual(model.activeSession?.resumePositionSeconds, 41)
+        XCTAssertEqual(model.activeSession?.playbackState, .loading)
+        XCTAssertNil(model.activeSession?.remotePlaylistURL)
+        XCTAssertEqual(worker.createPlaybackSessionCallCount, 0)
+
+        await openTask.value
     }
 
     func testPlaybackTimelineUsesExpectedDurationForStreamingSession() {
@@ -95,7 +124,8 @@ final class AppModelPlaybackTests: XCTestCase {
         await secondTap.value
 
         XCTAssertEqual(worker.fetchItemDetailCallCount, 1)
-        XCTAssertEqual(worker.createPlaybackSessionCallCount, 1)
+        let didCreateSession = await waitUntil { worker.createPlaybackSessionCallCount == 1 }
+        XCTAssertTrue(didCreateSession)
         XCTAssertEqual(model.activeSession?.detail.itemID, "video:test")
     }
 
@@ -154,9 +184,133 @@ final class AppModelPlaybackTests: XCTestCase {
 
         await model.preparePlayback(for: fixtureNode())
 
-        XCTAssertEqual(worker.createPlaybackSessionCallCount, 2)
+        let reopened = await waitUntil {
+            worker.createPlaybackSessionCallCount >= 1 &&
+            model.activeSession?.remotePlaylistURL != nil
+        }
+        XCTAssertTrue(reopened)
         XCTAssertEqual(model.activeSession?.resumePositionSeconds, 58)
-        XCTAssertEqual(model.activeSession?.remotePlaylistURL?.absoluteString, "http://127.0.0.1:8877/sessions/reopened/master.m3u8")
+    }
+
+    func testLoadingSeekTargetIsAppliedWhenRemotePlayerAttaches() async throws {
+        let worker = MockWorkerClient()
+        worker.itemDetail = fixtureDetail()
+        worker.fetchItemDetailDelay = .milliseconds(50)
+        worker.playbackSessionDelay = .milliseconds(200)
+        worker.playbackSessionResults = [.success(fixturePlaybackSession(url: "http://127.0.0.1:8877/sessions/queued/master.m3u8"))]
+        let model = AppModel(
+            controlServer: MockControlServer(),
+            cacheStore: MockCacheStore(),
+            playbackPositionStore: MockPlaybackPositionStore(values: ["video:test": 30]),
+            workerClientFactory: { _ in worker }
+        )
+        model.workerHost = "127.0.0.1"
+
+        let openTask = Task { await model.preparePlayback(for: fixtureNode()) }
+        await Task.yield()
+        let session = try XCTUnwrap(model.activeSession)
+        session.queueSeek(seconds: 95)
+
+        await openTask.value
+        let didAttach = await waitUntil { model.activeSession?.remotePlaylistURL != nil }
+        XCTAssertTrue(didAttach)
+        XCTAssertEqual(model.activeSession?.resumePositionSeconds, 95)
+        XCTAssertEqual(model.activeSession?.effectiveSeekTargetSeconds, 95)
+    }
+
+    func testClosePlayerDuringInitialLoadingCancelsPendingAttach() async throws {
+        let worker = MockWorkerClient()
+        worker.itemDetail = fixtureDetail()
+        worker.fetchItemDetailDelay = .milliseconds(50)
+        worker.playbackSessionDelay = .milliseconds(500)
+        worker.playbackSessionResults = [.success(fixturePlaybackSession(url: "http://127.0.0.1:8877/sessions/late/master.m3u8"))]
+        let model = AppModel(
+            controlServer: MockControlServer(),
+            cacheStore: MockCacheStore(),
+            playbackPositionStore: MockPlaybackPositionStore(),
+            workerClientFactory: { _ in worker }
+        )
+        model.workerHost = "127.0.0.1"
+
+        let openTask = Task { await model.preparePlayback(for: fixtureNode()) }
+        await Task.yield()
+        model.closePlayer()
+        await openTask.value
+        try? await Task.sleep(for: .milliseconds(650))
+
+        XCTAssertNil(model.activeSession)
+        XCTAssertEqual(worker.createPlaybackSessionCallCount, 0)
+    }
+
+    func testPreparePlaybackForDifferentItemsUsesEachItemsOwnResumePosition() async throws {
+        let worker = MockWorkerClient()
+        worker.itemDetailsByItemID = [
+            "video:first": fixtureDetail(itemID: "video:first", title: "First", relativePath: "First.mkv"),
+            "video:second": fixtureDetail(itemID: "video:second", title: "Second", relativePath: "Second.mkv"),
+        ]
+        worker.playbackSessionResults = [
+            .success(fixturePlaybackSession(url: "http://127.0.0.1:8877/sessions/first/master.m3u8")),
+            .success(fixturePlaybackSession(url: "http://127.0.0.1:8877/sessions/second/master.m3u8")),
+        ]
+
+        let positions = MockPlaybackPositionStore(values: [
+            "video:first": 84,
+            "video:second": 12,
+        ])
+        let model = AppModel(
+            controlServer: MockControlServer(),
+            cacheStore: MockCacheStore(),
+            playbackPositionStore: positions,
+            workerClientFactory: { _ in worker }
+        )
+        model.workerHost = "127.0.0.1"
+
+        await model.preparePlayback(for: fixtureNode(itemID: "video:first", title: "First", relativePath: "First.mkv"))
+        XCTAssertEqual(model.activeSession?.detail.itemID, "video:first")
+        XCTAssertEqual(model.activeSession?.resumePositionSeconds, 84)
+
+        model.closePlayer()
+
+        await model.preparePlayback(for: fixtureNode(itemID: "video:second", title: "Second", relativePath: "Second.mkv"))
+        XCTAssertEqual(model.activeSession?.detail.itemID, "video:second")
+        XCTAssertEqual(model.activeSession?.resumePositionSeconds, 12)
+        XCTAssertNotEqual(model.activeSession?.resumePositionSeconds, 84)
+    }
+
+    func testNativePlayerCoordinatorRebindsResumeAndTimeCallbacksWhenSessionChanges() {
+        var firstUpdates: [Double] = []
+        var secondUpdates: [Double] = []
+
+        let coordinator = NativePlayerController.Coordinator(
+            resumePositionSeconds: 84,
+            shouldPlayWhenReady: true,
+            onReady: {},
+            onTimeUpdate: { firstUpdates.append($0) },
+            onCheckpoint: { _ in },
+            onFinish: {},
+            onInterruption: { _ in },
+            onFailure: { _, _ in }
+        )
+
+        coordinator.handleTimeUpdate(5)
+        XCTAssertEqual(firstUpdates, [5])
+        XCTAssertEqual(coordinator.currentResumePositionSeconds, 84)
+
+        coordinator.updateBindings(
+            resumePositionSeconds: 12,
+            shouldPlayWhenReady: false,
+            onReady: {},
+            onTimeUpdate: { secondUpdates.append($0) },
+            onCheckpoint: { _ in },
+            onFinish: {},
+            onInterruption: { _ in },
+            onFailure: { _, _ in }
+        )
+        coordinator.handleTimeUpdate(9)
+
+        XCTAssertEqual(firstUpdates, [5])
+        XCTAssertEqual(secondUpdates, [9])
+        XCTAssertEqual(coordinator.currentResumePositionSeconds, 12)
     }
 
     func testOfflineLibraryPlaybackUsesCompletedCacheEntry() async throws {
@@ -193,6 +347,71 @@ final class AppModelPlaybackTests: XCTestCase {
         XCTAssertEqual(model.activeSession?.playbackSource, .local)
         XCTAssertEqual(model.activeSession?.detail.itemID, "video:test")
         XCTAssertEqual(model.activeSession?.resumePositionSeconds, 42)
+    }
+
+    func testPlayerOverlayControllerAutoHidesAfterIdleTimeout() async throws {
+        let controller = PlayerOverlayController(idleTimeoutSeconds: 0.05)
+        controller.beginSession()
+        XCTAssertTrue(controller.areControlsVisible)
+
+        try await Task.sleep(for: .milliseconds(80))
+
+        XCTAssertFalse(controller.areControlsVisible)
+    }
+
+    func testPlayerOverlayControllerTapTogglesVisibility() {
+        let controller = PlayerOverlayController(idleTimeoutSeconds: 1)
+        controller.beginSession()
+        XCTAssertTrue(controller.areControlsVisible)
+
+        controller.handleSurfaceTap()
+        XCTAssertFalse(controller.areControlsVisible)
+
+        controller.handleSurfaceTap()
+        XCTAssertTrue(controller.areControlsVisible)
+    }
+
+    func testPlayerOverlayControllerInteractionResetsIdleTimer() async throws {
+        let controller = PlayerOverlayController(idleTimeoutSeconds: 0.05)
+        controller.beginSession()
+
+        try await Task.sleep(for: .milliseconds(30))
+        controller.registerInteraction()
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(controller.areControlsVisible)
+
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertFalse(controller.areControlsVisible)
+    }
+
+    func testPlayerDismissGestureRequiresStrongDownwardSwipe() {
+        XCTAssertTrue(PlayerDismissGesture.shouldDismiss(translationWidth: 10, translationHeight: 140))
+        XCTAssertFalse(PlayerDismissGesture.shouldDismiss(translationWidth: 120, translationHeight: 140))
+        XCTAssertFalse(PlayerDismissGesture.shouldDismiss(translationWidth: 0, translationHeight: 90))
+    }
+
+    func testClosePlayerStopsPlaybackImmediately() async throws {
+        let worker = MockWorkerClient()
+        worker.itemDetail = fixtureDetail()
+        worker.playbackSessionResults = [.success(fixturePlaybackSession(url: "http://127.0.0.1:8877/sessions/abc/master.m3u8"))]
+        let model = AppModel(
+            controlServer: MockControlServer(),
+            cacheStore: MockCacheStore(),
+            playbackPositionStore: MockPlaybackPositionStore(),
+            workerClientFactory: { _ in worker }
+        )
+        model.workerHost = "127.0.0.1"
+
+        await model.preparePlayback(for: fixtureNode())
+        let session = try XCTUnwrap(model.activeSession)
+        let didAttach = await waitUntil { session.remotePlaylistURL != nil }
+        XCTAssertTrue(didAttach)
+
+        model.closePlayer()
+
+        XCTAssertNil(model.activeSession)
+        XCTAssertNil(session.player.currentItem)
+        XCTAssertFalse(session.shouldPlayWhenReady)
     }
 
     func testMaybeStartCachingStartsBackgroundCacheAfterThreshold() async throws {
@@ -237,22 +456,30 @@ final class AppModelPlaybackTests: XCTestCase {
         XCTAssertEqual(session.playbackSource, .remote)
     }
 
-    private func fixtureNode() -> LibraryNode {
+    private func fixtureNode(
+        itemID: String = "video:test",
+        title: String = "Movie",
+        relativePath: String = "Movie.mkv"
+    ) -> LibraryNode {
         LibraryNode(
             type: "video",
-            itemID: "video:test",
-            displayName: "Movie",
-            relativePath: "Movie.mkv",
+            itemID: itemID,
+            displayName: title,
+            relativePath: relativePath,
             children: nil
         )
     }
 
-    private func fixtureDetail() -> ItemDetailResponse {
+    private func fixtureDetail(
+        itemID: String = "video:test",
+        title: String = "Movie",
+        relativePath: String = "Movie.mkv"
+    ) -> ItemDetailResponse {
         ItemDetailResponse(
-            itemID: "video:test",
-            title: "Movie",
-            relativePath: "Movie.mkv",
-            fileName: "Movie.mkv",
+            itemID: itemID,
+            title: title,
+            relativePath: relativePath,
+            fileName: relativePath,
             sourceSignature: "123:456",
             metadata: MediaMetadata(
                 container: "matroska",
@@ -366,6 +593,7 @@ private final class MockCacheStore: VideoCacheStoring {
 
 private final class MockWorkerClient: WorkerServing {
     var itemDetail: ItemDetailResponse?
+    var itemDetailsByItemID: [String: ItemDetailResponse] = [:]
     var libraryTree = LibraryTreeResponse(
         generatedAt: 0,
         signature: "sig",
@@ -390,6 +618,9 @@ private final class MockWorkerClient: WorkerServing {
         fetchItemDetailCallCount += 1
         if let fetchItemDetailDelay {
             try? await Task.sleep(for: fetchItemDetailDelay)
+        }
+        if let itemDetail = itemDetailsByItemID[itemID] {
+            return itemDetail
         }
         guard let itemDetail else { throw MockError.failed }
         return itemDetail

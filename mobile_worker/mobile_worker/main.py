@@ -8,6 +8,10 @@ from .app import create_app
 from .config import (
     DEFAULT_PI_HOTSPOT_ADDRESS,
     DEFAULT_PI_SERVICE_NAME,
+    DEFAULT_PI_SYNC_REMOTE_PATH,
+    DEFAULT_PI_SYNC_SERVICE_NAME,
+    DEFAULT_PI_SYNC_SSH_PORT,
+    DEFAULT_PI_SYNC_SSH_USER,
     WorkerSettings,
 )
 
@@ -39,6 +43,27 @@ def parse_args() -> argparse.Namespace:
         default=DEFAULT_PI_SERVICE_NAME,
         help="Friendly Bonjour service name for Pi discovery.",
     )
+    serve.add_argument(
+        "--sync-service-name",
+        default=DEFAULT_PI_SYNC_SERVICE_NAME,
+        help="Friendly Bonjour service name for desktop-to-Pi sync discovery.",
+    )
+    serve.add_argument(
+        "--sync-ssh-port",
+        type=int,
+        default=DEFAULT_PI_SYNC_SSH_PORT,
+        help="SSH port advertised for desktop sync.",
+    )
+    serve.add_argument(
+        "--sync-ssh-user",
+        default=DEFAULT_PI_SYNC_SSH_USER,
+        help="SSH user advertised for desktop sync.",
+    )
+    serve.add_argument(
+        "--sync-remote-path",
+        default=DEFAULT_PI_SYNC_REMOTE_PATH,
+        help="Remote destination path advertised for desktop sync.",
+    )
     return parser.parse_args()
 
 
@@ -55,6 +80,12 @@ def main() -> None:
             enable_service_advertisement=bool(args.pi_mode),
             advertised_service_name=args.service_name,
             advertised_service_host=args.advertise_host,
+            enable_sync_service_advertisement=bool(args.pi_mode),
+            advertised_sync_service_name=args.sync_service_name,
+            advertised_sync_service_host=args.advertise_host,
+            advertised_sync_ssh_port=args.sync_ssh_port,
+            advertised_sync_ssh_user=args.sync_ssh_user,
+            advertised_sync_remote_path=args.sync_remote_path,
         )
         app = create_app(settings)
         uvicorn.run(app, host=args.host, port=args.port, log_level="info")

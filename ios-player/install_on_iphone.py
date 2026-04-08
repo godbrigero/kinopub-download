@@ -181,21 +181,30 @@ def prompt(text: str, *, default: str | None = None) -> str:
     return value or (default or "")
 
 
-def load_last_device_identifier() -> str | None:
+def load_last_used_values() -> dict[str, str]:
     if not LAST_DEVICE_PATH.exists():
-        return None
+        return {}
     try:
         payload = json.loads(LAST_DEVICE_PATH.read_text("utf-8"))
     except (OSError, json.JSONDecodeError):
-        return None
-    identifier = payload.get("identifier")
-    return identifier if isinstance(identifier, str) and identifier else None
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+
+    values: dict[str, str] = {}
+    for key in ("identifier", "name", "team_id", "bundle_id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value:
+            values[key] = value
+    return values
 
 
-def save_last_device(device: dict[str, str]) -> None:
-    payload = {
+def save_last_used_values(device: dict[str, str], team_id: str, bundle_id: str) -> None:
+    payload: dict[str, str] = {
         "identifier": device["identifier"],
         "name": device["name"],
+        "team_id": team_id,
+        "bundle_id": bundle_id,
     }
     LAST_DEVICE_PATH.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
 
@@ -296,7 +305,12 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--use-last-device",
         action="store_true",
-        help="Reuse the device identifier saved from the previous install.",
+        help="Reuse the Apple Developer Team ID saved from the previous install.",
+    )
+    parser.add_argument(
+        "--use-last-app-id",
+        action="store_true",
+        help="Reuse the bundle identifier saved from the previous install.",
     )
     parser.add_argument("--pair", action="store_true", help="Attempt to pair with the device before installing.")
     parser.add_argument("--launch", action="store_true", help="Launch the app after installation.")
@@ -309,6 +323,7 @@ def main() -> None:
     args = parse_args()
     ensure_tools()
     ensure_project_is_buildable()
+    last_used = load_last_used_values()
 
     devices = connected_devices()
     if args.list_devices:
@@ -322,33 +337,49 @@ def main() -> None:
             )
         return
 
-    preferred_device = args.device
-    if args.use_last_device:
-        if args.device:
-            raise SystemExit("Use either --device or --use-last-device, not both.")
-        preferred_device = load_last_device_identifier()
-        if not preferred_device:
-            raise SystemExit(
-                f"No previously used device ID was found at {LAST_DEVICE_PATH}.\n"
-                "Run the installer once without --use-last-device, or pass --device explicitly."
-            )
-        print(f"Using previously selected device: {preferred_device}")
+    device = choose_device(devices, args.device)
 
-    device = choose_device(devices, preferred_device)
-    save_last_device(device)
-    team_id = args.team_id or prompt("Apple Developer Team ID")
+    if args.use_last_device and args.team_id:
+        raise SystemExit("Use either --team-id or --use-last-device, not both.")
+    if args.use_last_app_id and args.bundle_id != DEFAULT_BUNDLE_ID:
+        raise SystemExit("Use either --bundle-id or --use-last-app-id, not both.")
+
+    team_id = args.team_id
+    if args.use_last_device:
+        team_id = last_used.get("team_id")
+        if not team_id:
+            raise SystemExit(
+                f"No previously used Apple Developer Team ID was found at {LAST_DEVICE_PATH}.\n"
+                "Run the installer once without --use-last-device, or pass --team-id explicitly."
+            )
+        print(f"Using previously selected Apple Developer Team ID: {team_id}")
+    if not team_id:
+        team_id = prompt("Apple Developer Team ID", default=last_used.get("team_id"))
     if not team_id:
         raise SystemExit("A Team ID is required for code signing.")
 
+    bundle_id = args.bundle_id
+    if args.use_last_app_id:
+        bundle_id = last_used.get("bundle_id")
+        if not bundle_id:
+            raise SystemExit(
+                f"No previously used app bundle ID was found at {LAST_DEVICE_PATH}.\n"
+                "Run the installer once without --use-last-app-id, or pass --bundle-id explicitly."
+            )
+        print(f"Using previously selected app bundle ID: {bundle_id}")
+
     maybe_pair(device["identifier"], args.pair)
-    app_path = build_app(team_id=team_id, bundle_id=args.bundle_id, configuration=args.configuration, build_dir=args.build_dir)
+    app_path = build_app(team_id=team_id, bundle_id=bundle_id, configuration=args.configuration, build_dir=args.build_dir)
     install_app(device["identifier"], app_path)
+    save_last_used_values(device, team_id, bundle_id)
 
     if args.launch:
-        launch_app(device["identifier"], args.bundle_id)
+        launch_app(device["identifier"], bundle_id)
 
     print("\nInstall complete.")
     print(f"Device: {device['name']} ({device['identifier']})")
+    print(f"Team ID: {team_id}")
+    print(f"Bundle ID: {bundle_id}")
     print(f"App bundle: {app_path}")
     if not args.launch:
         print("Open the app manually on the iPhone, or rerun with --launch.")

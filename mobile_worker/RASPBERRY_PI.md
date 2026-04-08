@@ -64,6 +64,26 @@ If it does not, enter one of these values manually:
 
 Then press `Connect To Fallback Host`.
 
+## Diagnostics Page
+
+The worker now exposes a built-in diagnostics page on the same port as the API.
+
+From any device connected to the Pi network, open one of these URLs:
+
+- `http://192.168.77.1:8877/diagnostics`
+- `http://kinopub-pi.local:8877/diagnostics`
+
+The page is intentionally simple and shows:
+
+- current CPU, memory, disk, load average, and temperature
+- top CPU-hungry processes on the Pi
+- active HLS sessions and VOD jobs inside the worker
+- control-channel connection state and basic worker metadata
+
+If you want the raw payload for debugging or scripting, use:
+
+- `http://192.168.77.1:8877/diagnostics.json`
+
 ## Notes
 
 - In Pi mode the phone connects to the worker over the Pi-hosted Wi-Fi hotspot.

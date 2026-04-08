@@ -40,6 +40,7 @@ struct RootView: View {
         }
         .fullScreenCover(item: $model.activeSession) { session in
             PlayerView(session: session)
+                .id(session.id)
                 .environmentObject(model)
         }
     }

@@ -10,6 +10,7 @@ from typing import Any
 
 import websockets
 from zeroconf import ServiceBrowser, ServiceInfo, ServiceListener, Zeroconf
+from zeroconf._exceptions import NonUniqueNameException
 
 
 def format_host_for_url(host: str) -> str:
@@ -169,12 +170,14 @@ class WorkerServiceAdvertiser:
         host: str,
         port: int,
         mode: str,
+        extra_properties: dict[bytes, bytes] | None = None,
     ) -> None:
         self.service_type = service_type
         self.service_name = service_name
         self.host = host
         self.port = port
         self.mode = mode
+        self.extra_properties = extra_properties or {}
         self._zeroconf: Zeroconf | None = None
         self._service_info: ServiceInfo | None = None
 
@@ -194,6 +197,7 @@ class WorkerServiceAdvertiser:
             b"mode": self.mode.encode("utf-8"),
             b"name": self.service_name.encode("utf-8"),
         }
+        properties.update(self.extra_properties)
         info = ServiceInfo(
             type_=self.service_type,
             name=f"{self.service_name}.{self.service_type}",
@@ -202,7 +206,11 @@ class WorkerServiceAdvertiser:
             properties=properties,
         )
         zeroconf = Zeroconf()
-        zeroconf.register_service(info)
+        try:
+            zeroconf.register_service(info, allow_name_change=True)
+        except NonUniqueNameException:
+            zeroconf.close()
+            raise
         self._zeroconf = zeroconf
         self._service_info = info
 

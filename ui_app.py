@@ -18,11 +18,21 @@ from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
+from runtime_cleanup import (
+    DEFAULT_UI_ARTIFACT_TTL_SECONDS,
+    DEFAULT_UI_LOG_KEEP_BYTES,
+    DEFAULT_UI_LOG_MAX_BYTES,
+    CleanupReport,
+    cleanup_directory_children,
+    prune_log_file,
+)
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 WEB_DIR = PROJECT_ROOT / "web"
 CONFIG_DIR = PROJECT_ROOT / "config"
 RUNTIME_DIR = PROJECT_ROOT / ".runtime" / "ui"
+COMET_PROFILE_DIR = PROJECT_ROOT / ".runtime" / "comet-profile"
 WORKER_CONFIG_PATH = CONFIG_DIR / "worker.json"
 WORKER_ENTRYPOINT = PROJECT_ROOT / "download_video.py"
 
@@ -69,6 +79,7 @@ def worker_alive(config: dict[str, Any]) -> bool:
 def start_worker(config: dict[str, Any]) -> subprocess.Popen[str]:
     RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
     log_path = RUNTIME_DIR / "worker-launch.log"
+    prune_log_file(log_path, max_bytes=DEFAULT_UI_LOG_MAX_BYTES, keep_bytes=DEFAULT_UI_LOG_KEEP_BYTES)
     log_handle = log_path.open("a", encoding="utf-8")
     process = subprocess.Popen(
         [
@@ -101,11 +112,39 @@ def ensure_worker(config: dict[str, Any], timeout: float = 8.0) -> bool:
     return False
 
 
+def cleanup_ui_runtime() -> CleanupReport:
+    RUNTIME_DIR.mkdir(parents=True, exist_ok=True)
+    report = CleanupReport(scope="ui-runtime")
+    cleanup_directory_children(
+        RUNTIME_DIR / "jobs",
+        report=report,
+        kind="ui-job",
+        older_than_seconds=DEFAULT_UI_ARTIFACT_TTL_SECONDS,
+        delete_hidden=True,
+    )
+    cleanup_directory_children(
+        RUNTIME_DIR / "inspect",
+        report=report,
+        kind="ui-inspect",
+        older_than_seconds=DEFAULT_UI_ARTIFACT_TTL_SECONDS,
+        delete_hidden=True,
+    )
+    cleanup_directory_children(
+        COMET_PROFILE_DIR,
+        report=report,
+        kind="comet-profile",
+        older_than_seconds=DEFAULT_UI_ARTIFACT_TTL_SECONDS,
+        delete_hidden=True,
+    )
+    return report.finish()
+
+
 WORKER_CONFIG = load_worker_config()
 
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    cleanup_ui_runtime()
     ensure_worker(WORKER_CONFIG)
     yield
 

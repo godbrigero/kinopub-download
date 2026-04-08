@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import shutil
+import time
 import types
 from pathlib import Path
 
@@ -53,7 +55,7 @@ async def test_vod_asset_creation_and_reuse(tmp_path: Path) -> None:
         display_name="fixture",
     )
 
-    manager = VodAssetManager(tmp_path / "runtime")
+    manager = VodAssetManager(tmp_path / "runtime", ttl_seconds=3600, max_bytes=1024 * 1024 * 1024)
     first = await manager.create_asset(item, initial_wait_seconds=20)
     second = await manager.create_asset(item, initial_wait_seconds=0)
 
@@ -78,7 +80,7 @@ async def test_vod_asset_signature_changes_when_source_changes(tmp_path: Path) -
         display_name="fixture",
     )
 
-    manager = VodAssetManager(tmp_path / "runtime")
+    manager = VodAssetManager(tmp_path / "runtime", ttl_seconds=3600, max_bytes=1024 * 1024 * 1024)
     first = await manager.create_asset(item, initial_wait_seconds=20)
 
     source_path.touch()
@@ -107,7 +109,7 @@ async def test_vod_asset_is_not_ready_until_full_file_is_cached(tmp_path: Path) 
         display_name="fixture",
     )
 
-    manager = VodAssetManager(tmp_path / "runtime")
+    manager = VodAssetManager(tmp_path / "runtime", ttl_seconds=3600, max_bytes=1024 * 1024 * 1024)
 
     async def fake_encode(self: VodAssetManager, asset) -> None:
         asset.asset_dir.mkdir(parents=True, exist_ok=True)
@@ -137,3 +139,108 @@ async def test_vod_asset_is_not_ready_until_full_file_is_cached(tmp_path: Path) 
     assert refreshed.ready is True
     assert refreshed.cached_on_pi is True
     assert refreshed.bytes_ready == len(b"complete-file")
+
+
+async def test_vod_cleanup_removes_stale_assets(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    manager = VodAssetManager(runtime_dir, ttl_seconds=10, max_bytes=1024 * 1024)
+
+    asset_dir = runtime_dir / "vod_stale"
+    asset_dir.mkdir(parents=True)
+    video_path = asset_dir / "video.mp4"
+    video_path.write_bytes(b"stale-video")
+    metadata_path = asset_dir / "metadata.json"
+    metadata_path.write_text(
+        json.dumps(
+            {
+                "asset_id": "vod:stale",
+                "item_id": "video:stale",
+                "relative_path": "stale.mkv",
+                "source_path": str(tmp_path / "downloads" / "stale.mkv"),
+                "source_signature": "sig",
+                "created_at": 1.0,
+                "last_access_at": 1.0,
+                "ready": True,
+                "cached_on_pi": True,
+                "bytes_ready": len(b"stale-video"),
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    await manager.cleanup()
+
+    assert not asset_dir.exists()
+
+
+async def test_vod_cleanup_enforces_budget_by_last_access(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    manager = VodAssetManager(runtime_dir, ttl_seconds=3600, max_bytes=1300)
+    base_time = time.time() - 300
+
+    for name, last_access_at, payload in (
+        ("vod_old", base_time, b"oldest-video" * 32),
+        ("vod_mid", base_time + 10, b"middle-video" * 32),
+        ("vod_new", base_time + 20, b"newest-video" * 32),
+    ):
+        asset_dir = runtime_dir / name
+        asset_dir.mkdir(parents=True)
+        (asset_dir / "video.mp4").write_bytes(payload)
+        (asset_dir / "metadata.json").write_text(
+            json.dumps(
+                {
+                    "asset_id": f"vod:{name}",
+                    "item_id": f"video:{name}",
+                    "relative_path": f"{name}.mkv",
+                    "source_path": str(tmp_path / "downloads" / f"{name}.mkv"),
+                    "source_signature": name,
+                    "created_at": last_access_at,
+                    "last_access_at": last_access_at,
+                    "ready": True,
+                    "cached_on_pi": True,
+                    "bytes_ready": len(payload),
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    await manager.cleanup()
+
+    assert not (runtime_dir / "vod_old").exists()
+    assert (runtime_dir / "vod_new").exists()
+
+
+async def test_vod_get_asset_reloads_metadata_after_restart(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    asset_dir = runtime_dir / "vod_reload"
+    asset_dir.mkdir(parents=True)
+    video_path = asset_dir / "video.mp4"
+    video_path.write_bytes(b"reload-video")
+    (asset_dir / ".complete").write_text("complete\n", encoding="utf-8")
+    (asset_dir / "metadata.json").write_text(
+        json.dumps(
+            {
+                "asset_id": "vod:reload",
+                "item_id": "video:reload",
+                "relative_path": "reload.mkv",
+                "source_path": str(tmp_path / "downloads" / "reload.mkv"),
+                "source_signature": "reload-sig",
+                "created_at": 100.0,
+                "last_access_at": 200.0,
+                "ready": True,
+                "cached_on_pi": True,
+                "bytes_ready": len(b"reload-video"),
+                "content_length": len(b"reload-video"),
+                "encoder": "copy",
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    manager = VodAssetManager(runtime_dir, ttl_seconds=3600, max_bytes=1024 * 1024)
+    asset = manager.get_asset("vod:reload")
+
+    assert asset.asset_id == "vod:reload"
+    assert asset.ready is True
+    assert asset.cached_on_pi is True
+    assert asset.bytes_ready == len(b"reload-video")

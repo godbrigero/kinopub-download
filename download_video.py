@@ -23,6 +23,9 @@ from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
+from desktop_sync import AutoSyncManager
+from runtime_cleanup import CleanupReport, summarize_paths
+
 
 PROJECT_ROOT = Path(__file__).resolve().parent
 CONFIG_DIR = PROJECT_ROOT / "config"
@@ -30,6 +33,13 @@ EXTENSION_DIR = PROJECT_ROOT / "extension"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "downloads"
 DEFAULT_RUNTIME_DIR = PROJECT_ROOT / ".runtime" / "worker"
 DEFAULT_JOBS_DIR = DEFAULT_RUNTIME_DIR / "jobs"
+DEFAULT_UI_RUNTIME_DIR = PROJECT_ROOT / ".runtime" / "ui"
+DEFAULT_UI_JOBS_DIR = DEFAULT_UI_RUNTIME_DIR / "jobs"
+DEFAULT_UI_INSPECT_DIR = DEFAULT_UI_RUNTIME_DIR / "inspect"
+DEFAULT_COMET_PROFILE_DIR = PROJECT_ROOT / ".runtime" / "comet-profile"
+DEFAULT_MOBILE_WORKER_RUNTIME_DIR = PROJECT_ROOT / ".runtime" / "mobile-worker"
+DEFAULT_MOBILE_HLS_DIR = DEFAULT_MOBILE_WORKER_RUNTIME_DIR / "hls"
+DEFAULT_MOBILE_VOD_DIR = DEFAULT_MOBILE_WORKER_RUNTIME_DIR / "vod"
 DEFAULT_CONFIG_PATH = CONFIG_DIR / "worker.json"
 DEFAULT_DIST_DIR = PROJECT_ROOT / "dist"
 
@@ -38,6 +48,11 @@ DEFAULT_PORT = 8766
 DEFAULT_TIMEOUT_MS = 180_000
 DEFAULT_DOWNLOAD_ATTEMPTS = 2
 DEFAULT_MAX_CONCURRENT_DOWNLOADS = 2
+DEFAULT_SYNC_SERVICE_TYPE = "_kinopub-sync._tcp.local."
+DEFAULT_SYNC_SETTLE_DELAY_SECONDS = 20.0
+DEFAULT_SYNC_POLL_INTERVAL_SECONDS = 2.0
+DEFAULT_SYNC_CONNECT_TIMEOUT_SECONDS = 5.0
+DEFAULT_SYNC_RETRY_BACKOFF_SECONDS = 5.0
 
 SAFE_REQUEST_HEADER_NAMES = {
     "accept",
@@ -66,6 +81,14 @@ HLS_ATTRIBUTE_PATTERN = re.compile(r'([A-Z0-9-]+)=("[^"]*"|[^,]+)')
 class WorkerConfig(BaseModel):
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
+    auto_sync_enabled: bool = True
+    sync_source_dir: Path = DEFAULT_OUTPUT_DIR
+    sync_service_type: str = DEFAULT_SYNC_SERVICE_TYPE
+    sync_settle_delay_seconds: float = DEFAULT_SYNC_SETTLE_DELAY_SECONDS
+    sync_poll_interval_seconds: float = DEFAULT_SYNC_POLL_INTERVAL_SECONDS
+    sync_connect_timeout_seconds: float = DEFAULT_SYNC_CONNECT_TIMEOUT_SECONDS
+    sync_retry_backoff_seconds: float = DEFAULT_SYNC_RETRY_BACKOFF_SECONDS
+    rsync_executable: str = "rsync"
 
 
 class PreparedItemRequest(BaseModel):
@@ -638,6 +661,22 @@ class WorkerManager:
         self.dispatch_lock = asyncio.Lock()
         DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
         DEFAULT_JOBS_DIR.mkdir(parents=True, exist_ok=True)
+        self.auto_sync = AutoSyncManager(
+            enabled=config.auto_sync_enabled,
+            source_dir=config.sync_source_dir,
+            service_type=config.sync_service_type,
+            settle_delay_seconds=config.sync_settle_delay_seconds,
+            poll_interval_seconds=config.sync_poll_interval_seconds,
+            rsync_executable=config.rsync_executable,
+            ssh_connect_timeout_seconds=config.sync_connect_timeout_seconds,
+            retry_backoff_seconds=config.sync_retry_backoff_seconds,
+        )
+
+    async def start(self) -> None:
+        await self.auto_sync.start()
+
+    async def stop(self) -> None:
+        await self.auto_sync.stop()
 
     def running_item_count(self) -> int:
         return sum(
@@ -681,6 +720,19 @@ class WorkerManager:
                 "active": len(active_jobs),
                 "needs_source_tab": needs_source_count,
             },
+            "storage": summarize_paths(
+                {
+                    "downloads": DEFAULT_OUTPUT_DIR,
+                    "runtime": PROJECT_ROOT / ".runtime",
+                    "worker_jobs": DEFAULT_JOBS_DIR,
+                    "ui_jobs": DEFAULT_UI_JOBS_DIR,
+                    "ui_inspect": DEFAULT_UI_INSPECT_DIR,
+                    "comet_profile": DEFAULT_COMET_PROFILE_DIR,
+                    "mobile_hls": DEFAULT_MOBILE_HLS_DIR,
+                    "mobile_vod": DEFAULT_MOBILE_VOD_DIR,
+                }
+            ),
+            "sync": self.auto_sync.snapshot(),
         }
 
     def metadata_from_request(self, request: PreparedItemRequest) -> dict[str, Any]:
@@ -1184,6 +1236,7 @@ async def health() -> dict[str, Any]:
         "ok": True,
         "time": time.time(),
         "downloads_dir": str(DEFAULT_OUTPUT_DIR),
+        "sync": MANAGER.auto_sync.snapshot(),
     }
 
 
@@ -1306,7 +1359,7 @@ def build_extension(output_dir: Path) -> tuple[Path, Path]:
 
 def parse_args(argv: list[str]) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Kinopub download worker")
-    parser.add_argument("command", nargs="?", default="serve", choices=["serve", "build-extension"])
+    parser.add_argument("command", nargs="?", default="serve", choices=["serve", "build-extension", "cleanup-runtime"])
     parser.add_argument("--host", default=None)
     parser.add_argument("--port", type=int, default=None)
     parser.add_argument("--output-dir", default=None)
@@ -1316,8 +1369,36 @@ def parse_args(argv: list[str]) -> argparse.Namespace:
 def run_server(host: str, port: int) -> None:
     if can_connect(host, port):
         raise RuntimeError(f"Port {port} is already in use on {host}.")
-    MANAGER.config = WorkerConfig(host=host, port=port)
+    MANAGER.config = MANAGER.config.model_copy(update={"host": host, "port": port})
     uvicorn.run(APP, host=host, port=port, log_level="info")
+
+
+def cleanup_runtime_artifacts() -> CleanupReport:
+    from runtime_cleanup import cleanup_directory_children
+
+    report = CleanupReport(scope="download-worker-runtime")
+    cleanup_directory_children(DEFAULT_UI_JOBS_DIR, report=report, kind="ui-job", delete_hidden=True)
+    cleanup_directory_children(DEFAULT_UI_INSPECT_DIR, report=report, kind="ui-inspect", delete_hidden=True)
+    cleanup_directory_children(DEFAULT_COMET_PROFILE_DIR, report=report, kind="comet-profile", delete_hidden=True)
+    cleanup_directory_children(DEFAULT_MOBILE_HLS_DIR, report=report, kind="mobile-hls", older_than_seconds=60 * 60, delete_hidden=True)
+    cleanup_directory_children(
+        DEFAULT_MOBILE_VOD_DIR,
+        report=report,
+        kind="mobile-vod",
+        older_than_seconds=60 * 60 * 24,
+        delete_hidden=True,
+    )
+    return report.finish()
+
+
+@APP.on_event("startup")
+async def app_startup() -> None:
+    await MANAGER.start()
+
+
+@APP.on_event("shutdown")
+async def app_shutdown() -> None:
+    await MANAGER.stop()
 
 
 def main() -> None:
@@ -1327,6 +1408,9 @@ def main() -> None:
         unpacked_dir, zip_path = build_extension(output_dir)
         print(f"Unpacked extension: {unpacked_dir}")
         print(f"Packaged extension: {zip_path}")
+        return
+    if args.command == "cleanup-runtime":
+        print(json.dumps(cleanup_runtime_artifacts().to_payload(), ensure_ascii=False, indent=2))
         return
 
     host = args.host or CONFIG.host

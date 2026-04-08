@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from .runtime_cleanup import CleanupReport, path_size_bytes
+
 from .library import MediaEntry
 
 
@@ -162,6 +164,7 @@ class SessionManager:
         self._lock = asyncio.Lock()
         self._sessions: dict[str, HlsSession] = {}
         self._session_ids_by_item_id: dict[str, str] = {}
+        self.last_cleanup_report = CleanupReport(scope="mobile-worker-hls").finish()
 
     def _write_master_playlist(self, session: HlsSession) -> None:
         session.session_dir.mkdir(parents=True, exist_ok=True)
@@ -346,6 +349,7 @@ class SessionManager:
         return session
 
     async def cleanup(self) -> None:
+        report = CleanupReport(scope="mobile-worker-hls")
         now = time.time()
         stale_ids: list[str] = []
 
@@ -369,7 +373,26 @@ class SessionManager:
                     await session.task
                 except asyncio.CancelledError:
                     pass
+            bytes_before = path_size_bytes(session.session_dir)
             shutil.rmtree(session.session_dir, ignore_errors=True)
+            if bytes_before > 0:
+                report.add_deleted(session.session_dir, kind="hls-session", bytes_before=bytes_before)
+
+        active_dirs = {
+            session.session_dir.resolve()
+            for session in self._sessions.values()
+        }
+        for session_dir in sorted(path for path in self.runtime_dir.iterdir() if path.is_dir()):
+            if session_dir.resolve() in active_dirs:
+                continue
+            if (now - session_dir.stat().st_mtime) <= self.session_ttl_seconds:
+                continue
+            bytes_before = path_size_bytes(session_dir)
+            shutil.rmtree(session_dir, ignore_errors=True)
+            if bytes_before > 0:
+                report.add_deleted(session_dir, kind="orphaned-hls-session", bytes_before=bytes_before)
+
+        self.last_cleanup_report = report.finish()
 
     def get_session(self, session_id: str) -> HlsSession:
         session = self._sessions.get(session_id)
@@ -386,4 +409,12 @@ class SessionManager:
             "ready": session.ready,
             "buffered_segment_count": session.buffered_segment_count,
             "encoder": session.encoder,
+        }
+
+    def storage_stats(self) -> dict[str, Any]:
+        return {
+            "path": str(self.runtime_dir),
+            "session_count": len(self._sessions),
+            "bytes": path_size_bytes(self.runtime_dir),
+            "last_cleanup": self.last_cleanup_report.to_payload(),
         }

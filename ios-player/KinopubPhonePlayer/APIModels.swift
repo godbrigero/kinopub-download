@@ -142,6 +142,23 @@ enum PlaybackSource: String {
     case local
 }
 
+enum PlayerPlaybackState: Equatable {
+    case loading
+    case ready
+    case reconnecting
+    case failed
+}
+
+enum PlayerDismissGesture {
+    static let minimumDismissDistance: CGFloat = 120
+    static let directionalRatio: CGFloat = 1.2
+
+    static func shouldDismiss(translationWidth: CGFloat, translationHeight: CGFloat) -> Bool {
+        guard translationHeight >= minimumDismissDistance else { return false }
+        return translationHeight > abs(translationWidth) * directionalRatio
+    }
+}
+
 enum PlaybackTimeline {
     static func displayDuration(expectedDuration: Double?, currentSeconds: Double) -> Double? {
         if let expectedDuration, expectedDuration.isFinite, expectedDuration > 0 {
@@ -179,25 +196,81 @@ enum PlaybackTimeline {
     }
 }
 
+@MainActor
+final class PlayerOverlayController: ObservableObject {
+    @Published private(set) var areControlsVisible = true
+
+    private let idleTimeoutSeconds: Double
+    private var autoHideTask: Task<Void, Never>?
+
+    init(idleTimeoutSeconds: Double = 3) {
+        self.idleTimeoutSeconds = idleTimeoutSeconds
+    }
+
+    func beginSession() {
+        showAndSchedule()
+    }
+
+    func registerInteraction() {
+        showAndSchedule()
+    }
+
+    func handleSurfaceTap() {
+        if areControlsVisible {
+            hide()
+        } else {
+            showAndSchedule()
+        }
+    }
+
+    func hide() {
+        autoHideTask?.cancel()
+        autoHideTask = nil
+        areControlsVisible = false
+    }
+
+    func showAndSchedule() {
+        autoHideTask?.cancel()
+        areControlsVisible = true
+        autoHideTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(self?.idleTimeoutSeconds ?? 3))
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.areControlsVisible = false
+                self?.autoHideTask = nil
+            }
+        }
+    }
+
+    deinit {
+        autoHideTask?.cancel()
+    }
+}
+
 final class PlayerSession: ObservableObject, Identifiable {
     let id = UUID()
-    let detail: ItemDetailResponse
+    @Published var detail: ItemDetailResponse
     var sourceSignature: String
     @Published var remotePlaylistURL: URL?
     @Published var localFileURL: URL?
     @Published var player: AVPlayer
     @Published var resumePositionSeconds: Double?
     @Published var playbackSource: PlaybackSource
+    @Published var playbackState: PlayerPlaybackState
+    @Published var pendingSeekSeconds: Double?
+    @Published var shouldPlayWhenReady: Bool
     @Published var cacheDownloadStarted = false
 
     init(
         detail: ItemDetailResponse,
         sourceSignature: String,
-        playbackURL: URL,
+        playbackURL: URL? = nil,
         playbackSource: PlaybackSource,
         resumePositionSeconds: Double?,
         remotePlaylistURL: URL?,
-        localFileURL: URL?
+        localFileURL: URL?,
+        playbackState: PlayerPlaybackState,
+        shouldPlayWhenReady: Bool = true
     ) {
         self.detail = detail
         self.sourceSignature = sourceSignature
@@ -205,6 +278,9 @@ final class PlayerSession: ObservableObject, Identifiable {
         self.playbackSource = playbackSource
         self.remotePlaylistURL = remotePlaylistURL
         self.localFileURL = localFileURL
+        self.playbackState = playbackState
+        self.pendingSeekSeconds = resumePositionSeconds
+        self.shouldPlayWhenReady = shouldPlayWhenReady
         self.player = PlayerSession.makePlayer(for: playbackURL)
     }
 
@@ -212,14 +288,36 @@ final class PlayerSession: ObservableObject, Identifiable {
         playbackSource == .remote
     }
 
+    var isInteractivePlaybackReady: Bool {
+        playbackState == .ready && player.currentItem != nil
+    }
+
+    var effectiveSeekTargetSeconds: Double {
+        max(0, pendingSeekSeconds ?? resumePositionSeconds ?? 0)
+    }
+
     func noteCachedFile(_ fileURL: URL) {
         localFileURL = fileURL
+    }
+
+    func updateDetail(_ detail: ItemDetailResponse) {
+        self.detail = detail
+        sourceSignature = detail.sourceSignature
+    }
+
+    func queueSeek(seconds: Double) {
+        let upperBound = detail.metadata.durationSeconds ?? .greatestFiniteMagnitude
+        let clamped = min(max(0, seconds), upperBound)
+        pendingSeekSeconds = clamped
+        resumePositionSeconds = clamped
     }
 
     func switchToRemote(playbackURL: URL, resumePositionSeconds: Double?) {
         remotePlaylistURL = playbackURL
         playbackSource = .remote
         self.resumePositionSeconds = resumePositionSeconds
+        pendingSeekSeconds = resumePositionSeconds
+        playbackState = .loading
         player.pause()
         player = Self.makePlayer(for: playbackURL)
     }
@@ -229,12 +327,25 @@ final class PlayerSession: ObservableObject, Identifiable {
         playbackSource = .local
         remotePlaylistURL = nil
         self.resumePositionSeconds = resumePositionSeconds
+        pendingSeekSeconds = resumePositionSeconds
+        playbackState = .ready
         player.pause()
         player = Self.makePlayer(for: fileURL)
     }
 
-    private static func makePlayer(for url: URL) -> AVPlayer {
-        let player = AVPlayer(url: url)
+    func stopPlayback() {
+        shouldPlayWhenReady = false
+        player.pause()
+        player.replaceCurrentItem(with: nil)
+    }
+
+    private static func makePlayer(for url: URL?) -> AVPlayer {
+        let player: AVPlayer
+        if let url {
+            player = AVPlayer(url: url)
+        } else {
+            player = AVPlayer()
+        }
         player.automaticallyWaitsToMinimizeStalling = true
         player.allowsExternalPlayback = true
         return player

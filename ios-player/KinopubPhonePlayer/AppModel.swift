@@ -95,6 +95,7 @@ final class AppModel: ObservableObject {
     private var probeTask: Task<Void, Never>?
     private var cacheTasks: [String: Task<Void, Never>] = [:]
     private var reconnectTask: Task<Void, Never>?
+    private var initialPlaybackTask: Task<Void, Never>?
     private var activePlaybackRequestID: UUID?
     private var activePlaybackRequestItemID: String?
 
@@ -225,45 +226,38 @@ final class AppModel: ObservableObject {
         }
 
         cancelReconnectTask()
+        initialPlaybackTask?.cancel()
         let requestID = UUID()
         activePlaybackRequestID = requestID
         activePlaybackRequestItemID = node.itemID
         isPreparingPlayback = true
         playbackPreparationMessage = "Preparing stream"
-        defer {
-            if activePlaybackRequestID == requestID {
-                activePlaybackRequestID = nil
-                activePlaybackRequestItemID = nil
-                isPreparingPlayback = false
-            }
-        }
+        let session = makeLoadingSession(for: node)
+        activeSession = session
+        errorMessage = nil
 
         do {
             let client = workerClientFactory(baseURL)
             let detail = try await client.fetchItemDetail(itemID: node.itemID)
             guard activePlaybackRequestID == requestID else { return }
-            playbackPreparationMessage = "Starting stream from Pi"
-            let playbackSession = try await client.createPlaybackSession(itemID: node.itemID)
-            guard activePlaybackRequestID == requestID else { return }
-
-            guard let playlistURL = URL(string: playbackSession.playlistURL) else {
-                throw URLError(.badURL)
-            }
-
-            let session = makeRemoteSession(
-                detail: detail,
-                playlistURL: playlistURL,
-                sourceSignature: detail.sourceSignature
-            )
+            session.updateDetail(detail)
             if let cachedURL = cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: detail.sourceSignature) {
                 session.noteCachedFile(cachedURL)
             }
-            activeSession = session
             errorMessage = nil
             refreshOfflineLibrary()
+            playbackPreparationMessage = "Starting stream from Pi"
+            isPreparingPlayback = false
+            activePlaybackRequestID = nil
+            activePlaybackRequestItemID = nil
+            beginInitialPlaybackAttach(for: session, baseURL: baseURL, startingMessage: "Starting stream from Pi")
         } catch {
             guard activePlaybackRequestID == requestID else { return }
+            session.playbackState = .failed
             errorMessage = error.localizedDescription
+            activePlaybackRequestID = nil
+            activePlaybackRequestItemID = nil
+            isPreparingPlayback = false
         }
     }
 
@@ -281,13 +275,17 @@ final class AppModel: ObservableObject {
         activePlaybackRequestItemID = nil
         isPreparingPlayback = false
         cancelReconnectTask()
-        activeSession?.player.pause()
+        initialPlaybackTask?.cancel()
+        initialPlaybackTask = nil
+        activeSession?.stopPlayback()
         activeSession = nil
     }
 
     func playerViewDidDisappear(for session: PlayerSession) {
         if activeSession?.id == session.id {
             cancelReconnectTask()
+            initialPlaybackTask?.cancel()
+            initialPlaybackTask = nil
             activeSession = nil
         }
     }
@@ -384,7 +382,8 @@ final class AppModel: ObservableObject {
             playbackSource: .remote,
             resumePositionSeconds: resumePosition(for: detail.itemID),
             remotePlaylistURL: playlistURL,
-            localFileURL: nil
+            localFileURL: nil,
+            playbackState: .loading
         )
     }
 
@@ -397,7 +396,20 @@ final class AppModel: ObservableObject {
             playbackSource: .local,
             resumePositionSeconds: resumePosition(for: detail.itemID),
             remotePlaylistURL: nil,
-            localFileURL: fileURL
+            localFileURL: fileURL,
+            playbackState: .ready
+        )
+    }
+
+    private func makeLoadingSession(for node: LibraryNode) -> PlayerSession {
+        PlayerSession(
+            detail: provisionalDetail(for: node),
+            sourceSignature: "pending:\(node.itemID)",
+            playbackSource: .remote,
+            resumePositionSeconds: resumePosition(for: node.itemID),
+            remotePlaylistURL: nil,
+            localFileURL: nil,
+            playbackState: .loading
         )
     }
 
@@ -419,6 +431,7 @@ final class AppModel: ObservableObject {
         guard reconnectTask == nil else { return }
 
         errorMessage = message
+        session.playbackState = .reconnecting
         reconnectTask = Task { [weak self] in
             guard let self else { return }
             var delaySeconds = 1.0
@@ -476,6 +489,7 @@ final class AppModel: ObservableObject {
                             return
                         }
                         session.switchToRemote(playbackURL: playlistURL, resumePositionSeconds: state.resume)
+                        session.playbackState = .loading
                         self.errorMessage = nil
                         self.reconnectTask = nil
                     }
@@ -489,6 +503,7 @@ final class AppModel: ObservableObject {
                             seconds: state.resume,
                             duration: session.detail.metadata.durationSeconds
                         )
+                        session.playbackState = .reconnecting
                         self.errorMessage = "Reconnecting to the Pi..."
                     }
                     try? await Task.sleep(for: .seconds(delaySeconds))
@@ -658,6 +673,72 @@ final class AppModel: ObservableObject {
     private func cancelReconnectTask() {
         reconnectTask?.cancel()
         reconnectTask = nil
+    }
+
+    private func beginInitialPlaybackAttach(for session: PlayerSession, baseURL: URL, startingMessage: String) {
+        initialPlaybackTask?.cancel()
+        initialPlaybackTask = Task { [weak self] in
+            guard let self else { return }
+            let client = await MainActor.run { self.workerClientFactory(baseURL) }
+            var delaySeconds = 1.0
+
+            while !Task.isCancelled {
+                do {
+                    let playbackSession = try await client.createPlaybackSession(itemID: session.detail.itemID)
+                    guard let playlistURL = URL(string: playbackSession.playlistURL) else {
+                        throw URLError(.badURL)
+                    }
+
+                    await MainActor.run {
+                        guard self.activeSession?.id == session.id else {
+                            self.initialPlaybackTask = nil
+                            return
+                        }
+                        session.switchToRemote(playbackURL: playlistURL, resumePositionSeconds: session.effectiveSeekTargetSeconds)
+                        self.playbackPreparationMessage = startingMessage
+                        self.errorMessage = nil
+                        self.initialPlaybackTask = nil
+                    }
+                    return
+                } catch is CancellationError {
+                    break
+                } catch {
+                    await MainActor.run {
+                        guard self.activeSession?.id == session.id else {
+                            self.initialPlaybackTask = nil
+                            return
+                        }
+                        session.playbackState = .loading
+                        self.playbackPreparationMessage = "Retrying stream"
+                    }
+                    try? await Task.sleep(for: .seconds(delaySeconds))
+                    delaySeconds = min(delaySeconds * 2, 15)
+                }
+            }
+
+            await MainActor.run {
+                self.initialPlaybackTask = nil
+            }
+        }
+    }
+
+    private func provisionalDetail(for node: LibraryNode) -> ItemDetailResponse {
+        ItemDetailResponse(
+            itemID: node.itemID,
+            title: node.displayName,
+            relativePath: node.relativePath,
+            fileName: (node.relativePath as NSString).lastPathComponent,
+            sourceSignature: "pending:\(node.itemID)",
+            metadata: MediaMetadata(
+                container: nil,
+                durationSeconds: nil,
+                width: nil,
+                height: nil,
+                resolution: nil,
+                audioStreams: [],
+                sizeBytes: nil
+            )
+        )
     }
 
     private func candidateHosts() -> [String] {

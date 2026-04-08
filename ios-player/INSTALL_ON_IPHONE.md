@@ -23,18 +23,30 @@ cd /Users/godbrigero/Downloads/kinopub-download
 python3 ios-player/install_on_iphone.py
 ```
 
-To reuse the previously selected iPhone on later runs:
+To reuse the previously saved Apple Developer Team ID on later runs:
 
 ```bash
 python3 ios-player/install_on_iphone.py --use-last-device
+```
+
+To reuse the previously saved app bundle ID:
+
+```bash
+python3 ios-player/install_on_iphone.py --use-last-app-id
+```
+
+To reuse both saved values together:
+
+```bash
+python3 ios-player/install_on_iphone.py --use-last-device --use-last-app-id
 ```
 
 The script will:
 
 1. Detect connected iPhones with Apple `devicectl`
 2. Ask which phone to use if more than one is connected
-3. Ask for your Apple Developer Team ID
-4. Build the app with automatic signing
+3. Ask for your Apple Developer Team ID, unless `--use-last-device` reuses the saved one
+4. Build the app with automatic signing, using the provided bundle ID or the saved one from `--use-last-app-id`
 5. Install the app on the phone
 6. Optionally launch it
 

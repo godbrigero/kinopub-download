@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -249,3 +250,19 @@ async def test_hls_session_recreates_after_expiration(tmp_path: Path) -> None:
     assert second.session_id != first.session_id
     if second.task is not None:
         await second.task
+
+
+async def test_hls_cleanup_removes_orphaned_session_directories_after_restart(tmp_path: Path) -> None:
+    runtime_dir = tmp_path / "runtime"
+    stale_dir = runtime_dir / "orphaned-session"
+    stale_dir.mkdir(parents=True)
+    (stale_dir / "segment_00001.ts").write_bytes(b"segment")
+    old_time = 1
+    os.utime(stale_dir, (old_time, old_time))
+    os.utime(stale_dir / "segment_00001.ts", (old_time, old_time))
+
+    manager = SessionManager(runtime_dir, session_ttl_seconds=10, session_limit=2)
+
+    await manager.cleanup()
+
+    assert not stale_dir.exists()

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import shutil
 import subprocess
 import threading
 import time
@@ -32,15 +33,24 @@ class MediaEntry:
 
 
 @dataclass(slots=True)
+class LibraryEntry:
+    item_id: str
+    absolute_path: Path
+    relative_path: str
+    display_name: str
+    entry_type: str
+
+
+@dataclass(slots=True)
 class LibrarySnapshot:
     tree: dict[str, Any]
-    items: dict[str, MediaEntry]
+    items: dict[str, LibraryEntry]
     signature: str
     generated_at: float
 
 
 def build_media_tree(downloads_dir: Path) -> LibrarySnapshot:
-    items: dict[str, MediaEntry] = {}
+    items: dict[str, LibraryEntry] = {}
 
     def walk(current_dir: Path, relative_dir: Path) -> list[dict[str, Any]]:
         children: list[dict[str, Any]] = []
@@ -56,12 +66,24 @@ def build_media_tree(downloads_dir: Path) -> LibrarySnapshot:
                 folder_children = walk(entry, entry_relative)
                 if not folder_children:
                     continue
+                folder_size = sum(int(child.get("size_bytes") or 0) for child in folder_children)
+                media_count = sum(int(child.get("media_count") or 0) for child in folder_children)
+                folder_item_id = stable_id("folder", entry_relative.as_posix())
+                items[folder_item_id] = LibraryEntry(
+                    item_id=folder_item_id,
+                    absolute_path=entry.resolve(),
+                    relative_path=entry_relative.as_posix(),
+                    display_name=entry.name,
+                    entry_type="folder",
+                )
                 children.append(
                     {
                         "type": "folder",
-                        "item_id": stable_id("folder", entry_relative.as_posix()),
+                        "item_id": folder_item_id,
                         "display_name": entry.name,
                         "relative_path": entry_relative.as_posix(),
+                        "size_bytes": folder_size,
+                        "media_count": media_count,
                         "children": folder_children,
                     }
                 )
@@ -72,11 +94,13 @@ def build_media_tree(downloads_dir: Path) -> LibrarySnapshot:
 
             relative_path = entry_relative.as_posix()
             item_id = stable_id("video", relative_path)
-            items[item_id] = MediaEntry(
+            file_size = entry.stat().st_size
+            items[item_id] = LibraryEntry(
                 item_id=item_id,
                 absolute_path=entry.resolve(),
                 relative_path=relative_path,
                 display_name=entry.stem,
+                entry_type="video",
             )
             children.append(
                 {
@@ -84,6 +108,8 @@ def build_media_tree(downloads_dir: Path) -> LibrarySnapshot:
                     "item_id": item_id,
                     "display_name": entry.stem,
                     "relative_path": relative_path,
+                    "size_bytes": file_size,
+                    "media_count": 1,
                 }
             )
 
@@ -110,6 +136,8 @@ def build_media_tree(downloads_dir: Path) -> LibrarySnapshot:
             "item_id": "folder:root",
             "display_name": downloads_dir.name,
             "relative_path": "",
+            "size_bytes": sum(int(child.get("size_bytes") or 0) for child in children),
+            "media_count": sum(int(child.get("media_count") or 0) for child in children),
             "children": children,
         },
         items=items,
@@ -243,12 +271,59 @@ class LibraryService:
             "root": snapshot.tree,
         }
 
-    def resolve_item(self, item_id: str) -> MediaEntry:
+    def resolve_entry(self, item_id: str) -> LibraryEntry:
         snapshot = self.refresh()
+        if item_id == "folder:root":
+            return LibraryEntry(
+                item_id="folder:root",
+                absolute_path=self.downloads_dir.resolve(),
+                relative_path="",
+                display_name=self.downloads_dir.name,
+                entry_type="folder",
+            )
         item = snapshot.items.get(item_id)
         if item is None:
             raise KeyError(item_id)
         return item
+
+    def resolve_item(self, item_id: str) -> MediaEntry:
+        item = self.resolve_entry(item_id)
+        if item.entry_type != "video":
+            raise KeyError(item_id)
+        return MediaEntry(
+            item_id=item.item_id,
+            absolute_path=item.absolute_path,
+            relative_path=item.relative_path,
+            display_name=item.display_name,
+        )
+
+    def delete_entry(self, item_id: str) -> dict[str, Any]:
+        entry = self.resolve_entry(item_id)
+        if item_id == "folder:root":
+            raise ValueError("Cannot delete the downloads root.")
+
+        root = self.downloads_dir.resolve()
+        target = entry.absolute_path.resolve()
+        if target != root and root not in target.parents:
+            raise ValueError("Refusing to delete outside the downloads directory.")
+        if not target.exists():
+            raise FileNotFoundError(entry.relative_path)
+
+        if entry.entry_type == "folder":
+            shutil.rmtree(target)
+        else:
+            target.unlink()
+
+        self.invalidate()
+        snapshot = self.refresh(force=True)
+        return {
+            "item_id": entry.item_id,
+            "type": entry.entry_type,
+            "display_name": entry.display_name,
+            "relative_path": entry.relative_path,
+            "signature": snapshot.signature,
+            "generated_at": snapshot.generated_at,
+        }
 
     def item_detail(self, item_id: str) -> dict[str, Any]:
         item = self.resolve_item(item_id)

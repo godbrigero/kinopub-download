@@ -7,11 +7,12 @@ from typing import Any
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, HTMLResponse
 from pydantic import BaseModel
 
 from .config import WorkerSettings
 from .control import ControlClient, WorkerServiceAdvertiser
+from .diagnostics import DiagnosticsCollector, render_dashboard
 from .hls import SessionManager
 from .library import LibraryService, MetadataCache
 from .vod import VodAssetManager
@@ -37,7 +38,11 @@ class AppState:
             session_ttl_seconds=settings.hls_session_ttl_seconds,
             session_limit=settings.hls_session_limit,
         )
-        self.vod_assets = VodAssetManager(runtime_dir=settings.vod_dir)
+        self.vod_assets = VodAssetManager(
+            runtime_dir=settings.vod_dir,
+            ttl_seconds=settings.vod_asset_ttl_seconds,
+            max_bytes=settings.vod_asset_max_bytes,
+        )
         self.control = (
             ControlClient(
                 service_type=settings.service_type,
@@ -58,12 +63,34 @@ class AppState:
             if settings.enable_service_advertisement
             else None
         )
+        self.sync_advertiser = (
+            WorkerServiceAdvertiser(
+                service_type=settings.advertised_sync_service_type,
+                service_name=settings.advertised_sync_service_name,
+                host=settings.advertised_sync_service_host,
+                port=settings.advertised_sync_ssh_port,
+                mode=settings.advertised_sync_service_mode,
+                extra_properties={
+                    b"ssh_port": str(settings.advertised_sync_ssh_port).encode("utf-8"),
+                    b"ssh_user": settings.advertised_sync_ssh_user.encode("utf-8"),
+                    b"remote_path": settings.advertised_sync_remote_path.encode("utf-8"),
+                },
+            )
+            if settings.enable_sync_service_advertisement
+            else None
+        )
         self.watch_task: asyncio.Task[None] | None = None
+        self.diagnostics = DiagnosticsCollector()
 
     async def start(self) -> None:
         self.library.refresh(force=True)
+        if self.settings.startup_cleanup_enabled:
+            await self.sessions.cleanup()
+            await self.vod_assets.cleanup()
         if self.advertiser is not None:
             await self.advertiser.start()
+        if self.sync_advertiser is not None:
+            await self.sync_advertiser.start()
         if self.control is not None:
             await self.control.start()
         self.watch_task = asyncio.create_task(self.watch_library())
@@ -77,6 +104,8 @@ class AppState:
                 pass
         if self.control is not None:
             await self.control.stop()
+        if self.sync_advertiser is not None:
+            await self.sync_advertiser.stop()
         if self.advertiser is not None:
             await self.advertiser.stop()
 
@@ -127,9 +156,38 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             "service_advertised": settings.enable_service_advertisement,
             "advertised_service_type": settings.advertised_service_type if settings.enable_service_advertisement else None,
             "advertised_service_host": settings.advertised_service_host if settings.enable_service_advertisement else None,
+            "sync_service_advertised": settings.enable_sync_service_advertisement,
+            "advertised_sync_service_type": (
+                settings.advertised_sync_service_type if settings.enable_sync_service_advertisement else None
+            ),
+            "advertised_sync_service_host": (
+                settings.advertised_sync_service_host if settings.enable_sync_service_advertisement else None
+            ),
+            "advertised_sync_ssh_port": (
+                settings.advertised_sync_ssh_port if settings.enable_sync_service_advertisement else None
+            ),
+            "advertised_sync_ssh_user": (
+                settings.advertised_sync_ssh_user if settings.enable_sync_service_advertisement else None
+            ),
+            "advertised_sync_remote_path": (
+                settings.advertised_sync_remote_path if settings.enable_sync_service_advertisement else None
+            ),
             "worker_port": settings.port,
             "worker_name": settings.worker_name,
+            "startup_cleanup_enabled": settings.startup_cleanup_enabled,
+            "hls_session_ttl_seconds": settings.hls_session_ttl_seconds,
+            "vod_asset_ttl_seconds": settings.vod_asset_ttl_seconds,
+            "vod_asset_max_bytes": settings.vod_asset_max_bytes,
         }
+
+    @app.get("/diagnostics.json")
+    async def diagnostics_json() -> dict[str, Any]:
+        return app_state.diagnostics.snapshot(app_state)
+
+    @app.get("/diagnostics", response_class=HTMLResponse)
+    async def diagnostics_page() -> HTMLResponse:
+        payload = app_state.diagnostics.snapshot(app_state)
+        return HTMLResponse(render_dashboard(payload))
 
     @app.get("/library/tree")
     async def library_tree() -> dict[str, Any]:
@@ -141,6 +199,18 @@ def create_app(settings: WorkerSettings | None = None) -> FastAPI:
             return app_state.library.item_detail(item_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail="Item not found.") from exc
+
+    @app.delete("/library/items/{item_id}")
+    async def delete_library_item(item_id: str) -> dict[str, Any]:
+        try:
+            deleted = app_state.library.delete_entry(item_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail="Item not found.") from exc
+        except FileNotFoundError as exc:
+            raise HTTPException(status_code=409, detail="Item disappeared before deletion.") from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return deleted
 
     @app.post("/sessions")
     async def create_session(payload: SessionCreateRequest, request: Request) -> dict[str, Any]:
