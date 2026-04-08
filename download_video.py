@@ -447,6 +447,12 @@ def cleanup_partial_output(output_path: Path) -> None:
     output_path.unlink(missing_ok=True)
 
 
+def cleanup_path(path: Path | None) -> None:
+    if path is None:
+        return
+    path.unlink(missing_ok=True)
+
+
 def load_log_text(path: Path | None) -> str:
     if not path or not path.exists():
         return ""
@@ -972,6 +978,9 @@ class WorkerManager:
         job.stop_requested = True
         self.log_event(job, "Stop requested.")
         for item in job.items:
+            if item.status not in {"completed", "failed", "stopped"}:
+                cleanup_partial_output(item.output_path)
+                cleanup_path(item.log_path)
             if item.process is not None:
                 item.process.terminate()
             elif item.status not in {"completed", "failed", "stopped"}:

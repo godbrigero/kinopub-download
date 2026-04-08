@@ -28,6 +28,7 @@
         "https://*.kino.pub/*"
       ],
       "js": [
+        "media_status_shared.js",
         "content_script.js"
       ],
       "run_at": "document_start"

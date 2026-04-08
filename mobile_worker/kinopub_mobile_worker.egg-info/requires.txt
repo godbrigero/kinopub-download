@@ -7,3 +7,4 @@ zeroconf<1,>=0.132
 [dev]
 pytest<9,>=8
 pytest-asyncio<1,>=0.24
+httpx<1,>=0.27

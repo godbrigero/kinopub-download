@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import platform
 import shutil
+import subprocess
 import time
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -12,11 +15,26 @@ from uuid import uuid4
 from .library import MediaEntry
 
 
+SAFE_H264_PIXEL_FORMATS = {"yuv420p", "yuvj420p"}
+SAFE_AAC_PROFILES = {"", "LC", "HE-AAC", "HE-AACv2"}
+
+
 def _encoder_args(codec: str) -> list[str]:
     if codec == "h264_videotoolbox":
         return [
             "-c:v",
             "h264_videotoolbox",
+            "-b:v",
+            "3500k",
+            "-maxrate",
+            "4000k",
+            "-bufsize",
+            "8000k",
+        ]
+    if codec == "h264_v4l2m2m":
+        return [
+            "-c:v",
+            "h264_v4l2m2m",
             "-b:v",
             "3500k",
             "-maxrate",
@@ -36,10 +54,77 @@ def _encoder_args(codec: str) -> list[str]:
     ]
 
 
-def _preferred_codecs() -> list[str]:
+@lru_cache(maxsize=1)
+def _available_ffmpeg_encoders() -> set[str]:
+    result = subprocess.run(
+        ["ffmpeg", "-hide_banner", "-encoders"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    combined = "\n".join(part for part in (result.stdout, result.stderr) if part)
+    encoders: set[str] = set()
+    for line in combined.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].startswith("V"):
+            encoders.add(parts[1])
+    return encoders
+
+
+def _preferred_transcode_codecs() -> list[str]:
     if platform.system() == "Darwin":
         return ["h264_videotoolbox", "libx264"]
+    if platform.system() == "Linux" and "h264_v4l2m2m" in _available_ffmpeg_encoders():
+        return ["h264_v4l2m2m", "libx264"]
     return ["libx264"]
+
+
+def _probe_streams(path: Path) -> dict[str, Any]:
+    result = subprocess.run(
+        [
+            "ffprobe",
+            "-v",
+            "error",
+            "-show_streams",
+            "-show_format",
+            "-of",
+            "json",
+            str(path),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout or "{}")
+
+
+def _source_supports_copy(path: Path) -> bool:
+    try:
+        payload = _probe_streams(path)
+    except (subprocess.CalledProcessError, OSError, json.JSONDecodeError):
+        return False
+
+    streams = payload.get("streams") or []
+    video_stream = next((stream for stream in streams if stream.get("codec_type") == "video"), None)
+    if not isinstance(video_stream, dict):
+        return False
+
+    if video_stream.get("codec_name") != "h264":
+        return False
+
+    pixel_format = str(video_stream.get("pix_fmt") or "")
+    if pixel_format and pixel_format not in SAFE_H264_PIXEL_FORMATS:
+        return False
+
+    audio_streams = [stream for stream in streams if stream.get("codec_type") == "audio"]
+    for audio_stream in audio_streams:
+        if audio_stream.get("codec_name") != "aac":
+            return False
+        profile = str(audio_stream.get("profile") or "")
+        if profile not in SAFE_AAC_PROFILES:
+            return False
+
+    return True
 
 
 @dataclass(slots=True)
@@ -88,9 +173,9 @@ class SessionManager:
             encoding="utf-8",
         )
 
-    async def _run_ffmpeg(self, session: HlsSession, codec: str) -> None:
+    def _ffmpeg_args(self, session: HlsSession, mode: str) -> list[str]:
         segment_pattern = session.session_dir / "segment_%05d.ts"
-        args = [
+        args: list[str] = [
             "ffmpeg",
             "-hide_banner",
             "-loglevel",
@@ -98,34 +183,70 @@ class SessionManager:
             "-y",
             "-i",
             str(session.item.absolute_path),
-            "-vf",
-            "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease",
-            "-pix_fmt",
-            "yuv420p",
-            *_encoder_args(codec),
-            "-c:a",
-            "aac",
-            "-b:a",
-            "128k",
-            "-ac",
-            "2",
+            "-map",
+            "0:v:0",
+            "-map",
+            "0:a:0?",
+            "-dn",
             "-sn",
-            "-f",
-            "hls",
-            "-hls_time",
-            "6",
-            "-hls_list_size",
-            "0",
-            "-hls_segment_type",
-            "mpegts",
-            "-hls_flags",
-            "independent_segments",
-            "-hls_segment_filename",
-            str(segment_pattern),
-            str(session.media_playlist_path),
         ]
+
+        if mode == "copy":
+            args.extend(
+                [
+                    "-c:v",
+                    "copy",
+                    "-c:a",
+                    "copy",
+                ]
+            )
+        else:
+            args.extend(
+                [
+                    "-vf",
+                    "scale=w='min(1280,iw)':h='min(720,ih)':force_original_aspect_ratio=decrease",
+                    "-pix_fmt",
+                    "yuv420p",
+                    *_encoder_args(mode),
+                    "-force_key_frames",
+                    "expr:gte(t,n_forced*6)",
+                    "-c:a",
+                    "aac",
+                    "-b:a",
+                    "128k",
+                    "-ac",
+                    "2",
+                ]
+            )
+
+        args.extend(
+            [
+                "-muxpreload",
+                "0",
+                "-muxdelay",
+                "0",
+                "-f",
+                "hls",
+                "-hls_playlist_type",
+                "event",
+                "-hls_time",
+                "6",
+                "-hls_list_size",
+                "0",
+                "-hls_segment_type",
+                "mpegts",
+                "-hls_flags",
+                "independent_segments",
+                "-hls_segment_filename",
+                str(segment_pattern),
+                str(session.media_playlist_path),
+            ]
+        )
+        return args
+
+    async def _run_ffmpeg(self, session: HlsSession, mode: str) -> None:
         process = await asyncio.create_subprocess_exec(
-            *args,
+            *self._ffmpeg_args(session, mode),
             stdout=asyncio.subprocess.DEVNULL,
             stderr=asyncio.subprocess.PIPE,
         )
@@ -137,7 +258,7 @@ class SessionManager:
                 session.buffered_segment_count = segment_count
                 if session.media_playlist_path.exists() and segment_count >= 1:
                     session.ready = True
-                    session.encoder = codec
+                    session.encoder = mode
                     session.ready_event.set()
 
                 if process.returncode is not None:
@@ -166,21 +287,25 @@ class SessionManager:
         session.buffered_segment_count = len(list(session.session_dir.glob("segment_*.ts")))
         session.ready = session.media_playlist_path.exists() and session.buffered_segment_count >= 1
         if session.ready:
-            session.encoder = codec
+            session.encoder = mode
             session.ready_event.set()
 
     async def _encode_with_fallback(self, session: HlsSession) -> None:
-        codecs = _preferred_codecs()
+        modes: list[str] = []
+        if _source_supports_copy(session.item.absolute_path):
+            modes.append("copy")
+        modes.extend(_preferred_transcode_codecs())
+
         last_error: Exception | None = None
 
-        for index, codec in enumerate(codecs):
+        for index, mode in enumerate(modes):
             try:
-                await self._run_ffmpeg(session, codec)
+                await self._run_ffmpeg(session, mode)
                 session.error = None
                 return
             except Exception as exc:  # pragma: no cover - exercised in integration tests
                 last_error = exc
-                if index == len(codecs) - 1:
+                if index == len(modes) - 1:
                     break
                 shutil.rmtree(session.session_dir, ignore_errors=True)
                 self._write_master_playlist(session)

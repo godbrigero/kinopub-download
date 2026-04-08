@@ -1,4 +1,11 @@
-const DEFAULT_WORKER_HTTP_URL = "http://127.0.0.1:8766";
+const {
+  DEFAULT_WORKER_HTTP_URL,
+  normalizePageUrl,
+  normalizeMediaKey,
+  parseDownloadEntry,
+  groupDownloads,
+} = window.KPDownloaderShared || {};
+
 const DEFAULT_WORKER_COMMAND =
   "cd /Users/godbrigero/Downloads/kinopub-download && python3 download_video.py serve";
 const SUPPORTED_PAGE_PATTERN = /^https:\/\/(?:[^/]+\.)?kino\.pub\/item\/(?:view|play)\//i;
@@ -73,129 +80,6 @@ function escapeHtml(value) {
 function safeImageUrl(value) {
   const text = String(value || "").trim();
   return /^https?:\/\//i.test(text) ? text : "";
-}
-
-
-function normalizePageUrl(value) {
-  try {
-    const url = new URL(value);
-    return `${url.origin}${url.pathname}`;
-  } catch (error) {
-    return String(value || "");
-  }
-}
-
-
-function normalizeMediaKey(value) {
-  return String(value || "")
-    .normalize("NFKC")
-    .toLowerCase()
-    .replace(/[^\p{L}\p{N}]+/gu, " ")
-    .trim();
-}
-
-
-function stripExtension(value) {
-  return String(value || "").replace(/\.[^.]+$/, "");
-}
-
-
-function parseDownloadEntry(entry) {
-  const relativePath = String(entry?.relative_path || entry?.path || "");
-  const parts = relativePath.split("/").filter(Boolean);
-  const fileName = parts.at(-1) || "";
-  const fileStem = stripExtension(fileName);
-
-  if (parts.length >= 3) {
-    const seasonMatch = parts[1].match(/^Season\s+(\d+)$/i);
-    if (seasonMatch) {
-      const showTitle = parts[0];
-      const codeMatch = fileStem.match(/S(\d+)E(\d+)/i);
-      const titleMatch = fileStem.match(/S\d+E\d+\s*-\s*(.+)$/i);
-      const seasonNumber = Number.parseInt(seasonMatch[1], 10);
-      const episodeNumber = codeMatch ? Number.parseInt(codeMatch[2], 10) : null;
-      return {
-        kind: "episode",
-        showTitle,
-        showKey: normalizeMediaKey(showTitle),
-        seasonNumber: Number.isFinite(seasonNumber) ? seasonNumber : null,
-        episodeNumber: Number.isFinite(episodeNumber) ? episodeNumber : null,
-        episodeCode: codeMatch ? `S${codeMatch[1].padStart(2, "0")}E${codeMatch[2].padStart(2, "0")}` : null,
-        episodeTitle: titleMatch ? titleMatch[1].trim() : null,
-        fileName,
-        relativePath,
-        size: entry?.size || "",
-        modifiedAt: Number(entry?.modified_at || 0),
-      };
-    }
-  }
-
-  const movieTitle = parts.length >= 2 ? parts[0] : fileStem || relativePath;
-  return {
-    kind: "movie",
-    movieTitle,
-    movieKey: normalizeMediaKey(movieTitle),
-    fileName,
-    relativePath,
-    size: entry?.size || "",
-    modifiedAt: Number(entry?.modified_at || 0),
-  };
-}
-
-
-function groupDownloads(entries) {
-  const showsByKey = new Map();
-  const movies = [];
-
-  for (const entry of entries || []) {
-    const parsed = parseDownloadEntry(entry);
-    if (parsed.kind === "episode") {
-      const existingShow = showsByKey.get(parsed.showKey) || {
-        showTitle: parsed.showTitle,
-        showKey: parsed.showKey,
-        seasonsByNumber: new Map(),
-      };
-      const seasonKey = parsed.seasonNumber ?? 0;
-      const existingSeason = existingShow.seasonsByNumber.get(seasonKey) || {
-        seasonNumber: parsed.seasonNumber,
-        episodes: [],
-      };
-      existingSeason.episodes.push(parsed);
-      existingShow.seasonsByNumber.set(seasonKey, existingSeason);
-      showsByKey.set(parsed.showKey, existingShow);
-      continue;
-    }
-
-    movies.push(parsed);
-  }
-
-  const shows = Array.from(showsByKey.values()).map((show) => {
-    const seasons = Array.from(show.seasonsByNumber.values())
-      .sort((left, right) => (left.seasonNumber ?? 0) - (right.seasonNumber ?? 0))
-      .map((season) => ({
-        seasonNumber: season.seasonNumber,
-        episodes: season.episodes.sort((left, right) => {
-          const leftEpisode = left.episodeNumber ?? 0;
-          const rightEpisode = right.episodeNumber ?? 0;
-          if (leftEpisode !== rightEpisode) {
-            return leftEpisode - rightEpisode;
-          }
-          return right.modifiedAt - left.modifiedAt;
-        }),
-      }));
-    const totalEpisodes = seasons.reduce((sum, season) => sum + season.episodes.length, 0);
-    return {
-      showTitle: show.showTitle,
-      showKey: show.showKey,
-      seasons,
-      totalEpisodes,
-    };
-  });
-
-  shows.sort((left, right) => left.showTitle.localeCompare(right.showTitle, "ru"));
-  movies.sort((left, right) => right.modifiedAt - left.modifiedAt);
-
-  return { shows, movies };
 }
 
 
@@ -654,8 +538,8 @@ function renderCurrentPage() {
   if (!state.activeTab || !SUPPORTED_PAGE_PATTERN.test(state.activeTab.url || "")) {
     container.innerHTML = `
       <div class="notice">
-        <strong>Open a Kino.pub item page first.</strong>
-        <div class="muted">This popup only works on the current visible <code>kino.pub/item/view</code> or <code>kino.pub/item/play</code> page.</div>
+        <strong>Open a Kino.pub item page to queue a download.</strong>
+        <div class="muted">Queueing from the popup works on the current visible <code>kino.pub/item/view</code> or <code>kino.pub/item/play</code> page. The on-page saved, queued, downloading, and failed badges can still appear on other Kino.pub pages.</div>
       </div>
     `;
     return;

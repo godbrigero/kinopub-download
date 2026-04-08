@@ -16,3 +16,5 @@ downloads/
 fixtures/
 build/
 .build/
+website-examples/
+.last-used-device.json

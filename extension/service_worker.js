@@ -1,3 +1,6 @@
+importScripts("media_status_shared.js");
+
+const { DEFAULT_WORKER_HTTP_URL } = self.KPDownloaderShared || {};
 const MANIFEST_PATTERN = /\.((m3u8)|(mpd))($|[?#])/i;
 const SUBTITLE_PATTERN = /\/subtitles?\//i;
 const TRAILER_PATTERN = /\/trailers?\//i;
@@ -9,6 +12,61 @@ const state = {
 
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+
+async function currentWorkerHttpUrl() {
+  const stored = await chrome.storage.sync.get({
+    workerHttpUrl: DEFAULT_WORKER_HTTP_URL,
+  });
+  return String(stored.workerHttpUrl || DEFAULT_WORKER_HTTP_URL).trim() || DEFAULT_WORKER_HTTP_URL;
+}
+
+
+async function fetchWorkerJson(baseUrl, path, init = {}) {
+  const response = await fetch(`${String(baseUrl || "").replace(/\/+$/, "")}${path}`, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init.headers || {}),
+    },
+  });
+
+  let payload = null;
+  try {
+    payload = await response.json();
+  } catch (error) {}
+
+  if (!response.ok) {
+    throw new Error(String(payload?.detail || `HTTP ${response.status}`));
+  }
+
+  return payload;
+}
+
+
+async function fetchWorkerStatusSnapshot() {
+  const workerHttpUrl = await currentWorkerHttpUrl();
+  try {
+    await fetchWorkerJson(workerHttpUrl, "/health");
+    const [downloadsPayload, jobsPayload] = await Promise.all([
+      fetchWorkerJson(workerHttpUrl, "/downloads"),
+      fetchWorkerJson(workerHttpUrl, "/jobs"),
+    ]);
+    return {
+      workerOnline: true,
+      downloads: Array.isArray(downloadsPayload?.downloads) ? downloadsPayload.downloads : [],
+      jobs: Array.isArray(jobsPayload?.jobs) ? jobsPayload.jobs : [],
+      fetchedAt: Date.now(),
+    };
+  } catch (error) {
+    return {
+      workerOnline: false,
+      downloads: [],
+      jobs: [],
+      fetchedAt: Date.now(),
+    };
+  }
 }
 
 
@@ -113,7 +171,7 @@ async function ensureTabHelper(tabId) {
   try {
     await chrome.scripting.executeScript({
       target: { tabId },
-      files: ["content_script.js"],
+      files: ["media_status_shared.js", "content_script.js"],
     });
   } catch (error) {
     // The helper is usually already present on Kino.pub pages.
@@ -348,6 +406,20 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type === "ping") {
     sendResponse({ ok: true });
     return false;
+  }
+
+  if (message?.type === "get-worker-status-snapshot") {
+    fetchWorkerStatusSnapshot()
+      .then(sendResponse)
+      .catch(() =>
+        sendResponse({
+          workerOnline: false,
+          downloads: [],
+          jobs: [],
+          fetchedAt: Date.now(),
+        })
+      );
+    return true;
   }
 
   return false;

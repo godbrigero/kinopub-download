@@ -6,12 +6,30 @@ struct PlayerView: View {
     @ObservedObject var session: PlayerSession
     @Environment(\.scenePhase) private var scenePhase
 
+    @State private var currentSeconds: Double = 0
+    @State private var displayedSeconds: Double = 0
+    @State private var isScrubbing = false
+    @State private var isPlaying = true
+
+    private var timelineDuration: Double? {
+        PlaybackTimeline.displayDuration(
+            expectedDuration: session.detail.metadata.durationSeconds,
+            currentSeconds: currentSeconds
+        )
+    }
+
     var body: some View {
         ZStack {
             NativePlayerController(
                 player: session.player,
                 resumePositionSeconds: session.resumePositionSeconds,
-                onProgress: { seconds in
+                onTimeUpdate: { seconds in
+                    currentSeconds = seconds
+                    if !isScrubbing {
+                        displayedSeconds = PlaybackTimeline.displayCurrentTime(seconds, duration: timelineDuration)
+                    }
+                },
+                onCheckpoint: { seconds in
                     model.savePlaybackPosition(
                         for: session.detail.itemID,
                         seconds: seconds,
@@ -20,16 +38,97 @@ struct PlayerView: View {
                     model.maybeStartCaching(for: session, at: seconds)
                 },
                 onFinish: {
+                    isPlaying = false
                     model.clearPlaybackPosition(for: session.detail.itemID)
                 },
                 onInterruption: { seconds in
+                    isPlaying = false
                     model.handlePlaybackInterruption(for: session, at: seconds)
                 },
                 onFailure: { message, seconds in
+                    isPlaying = false
                     model.handlePlaybackFailure(for: session, message: message, at: seconds)
                 }
             )
             .ignoresSafeArea()
+
+            VStack {
+                HStack(spacing: 14) {
+                    Button {
+                        persistCurrentPosition()
+                        model.closePlayer()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.title2.weight(.semibold))
+                            .frame(width: 52, height: 52)
+                            .background(Color.black.opacity(0.45), in: Circle())
+                    }
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text(session.detail.title)
+                            .font(.headline)
+                            .foregroundStyle(.white)
+                            .lineLimit(1)
+                        Text(session.detail.relativePath)
+                            .font(.footnote)
+                            .foregroundStyle(.white.opacity(0.7))
+                            .lineLimit(1)
+                    }
+
+                    Spacer()
+
+                    AirPlayRoutePicker()
+                        .frame(width: 52, height: 52)
+                        .background(Color.black.opacity(0.45), in: Circle())
+                }
+                .padding(.horizontal, 20)
+                .padding(.top, 10)
+
+                Spacer()
+
+                VStack(spacing: 16) {
+                    HStack(spacing: 18) {
+                        skipButton(systemImage: "gobackward.15") {
+                            seek(by: -15)
+                        }
+
+                        Button {
+                            togglePlayback()
+                        } label: {
+                            Image(systemName: isPlaying ? "pause.fill" : "play.fill")
+                                .font(.system(size: 28, weight: .bold))
+                                .frame(width: 72, height: 72)
+                                .background(Color.white.opacity(0.14), in: Circle())
+                        }
+
+                        skipButton(systemImage: "goforward.15") {
+                            seek(by: 15)
+                        }
+                    }
+                    .foregroundStyle(.white)
+
+                    VStack(spacing: 8) {
+                        timelineSlider
+
+                        HStack {
+                            Text(PlaybackTimeline.format(seconds: displayedSeconds))
+                            Spacer()
+                            Text(
+                                PlaybackTimeline.format(
+                                    seconds: timelineDuration ?? displayedSeconds
+                                )
+                            )
+                        }
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(.white.opacity(0.82))
+                    }
+                }
+                .padding(.horizontal, 18)
+                .padding(.vertical, 16)
+                .background(Color.black.opacity(0.5), in: RoundedRectangle(cornerRadius: 26, style: .continuous))
+                .padding(.horizontal, 16)
+                .padding(.bottom, 24)
+            }
 
             if let errorMessage = model.errorMessage {
                 VStack {
@@ -41,64 +140,20 @@ struct PlayerView: View {
                         .padding(.vertical, 10)
                         .background(Color.red.opacity(0.85), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
                         .padding(.horizontal, 16)
-                        .padding(.bottom, 28)
+                        .padding(.bottom, 140)
                 }
             }
-
-            /*VStack {
-                HStack {
-                    Spacer()
-                    Button {
-                        persistCurrentPosition()
-                        model.closePlayer()
-                    } label: {
-                        Text("Done")
-                            .font(.headline)
-                            .padding(.horizontal, 18)
-                            .padding(.vertical, 10)
-                            .background(.ultraThinMaterial, in: Capsule())
-                    }
-                }
-                .padding(.horizontal, 20)
-                .padding(.top, 10)
-
-                Spacer()
-
-                HStack(spacing: 18) {
-                    skipButton(systemImage: "gobackward.15") {
-                        seek(by: -15)
-                    }
-
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(session.detail.title)
-                            .font(.headline)
-                            .lineLimit(1)
-                        Text(session.detail.relativePath)
-                            .font(.footnote)
-                            .foregroundStyle(.white.opacity(0.65))
-                            .lineLimit(1)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    skipButton(systemImage: "goforward.15") {
-                        seek(by: 15)
-                    }
-                }
-                .padding(.horizontal, 18)
-                .padding(.vertical, 14)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 26, style: .continuous))
-                .padding(.horizontal, 16)
-                .padding(.bottom, 20)
-            }*/
         }
         .statusBarHidden()
         .preferredColorScheme(.dark)
         .onAppear {
             configureAudioSession()
+            displayedSeconds = session.resumePositionSeconds ?? 0
         }
         .onDisappear {
             persistCurrentPosition()
             session.player.pause()
+            model.playerViewDidDisappear(for: session)
         }
         .onChange(of: scenePhase) {
             if scenePhase != .active {
@@ -117,6 +172,26 @@ struct PlayerView: View {
         .foregroundStyle(.white)
     }
 
+    private var timelineSlider: some View {
+        let duration = timelineDuration ?? max(displayedSeconds, 1)
+
+        return Slider(
+            value: Binding(
+                get: { displayedSeconds },
+                set: { displayedSeconds = $0 }
+            ),
+            in: 0 ... max(duration, 1),
+            onEditingChanged: { editing in
+                isScrubbing = editing
+                if !editing {
+                    seek(to: displayedSeconds)
+                }
+            }
+        )
+        .tint(Color(red: 0.15, green: 0.70, blue: 0.48))
+        .disabled(timelineDuration == nil)
+    }
+
     private func configureAudioSession() {
         do {
             try AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback, options: [])
@@ -128,10 +203,30 @@ struct PlayerView: View {
 
     private func seek(by delta: Double) {
         let current = session.player.currentTime().seconds
-        let duration = session.player.currentItem?.duration.seconds
-        let upperBound = (duration?.isFinite == true) ? max(0, duration ?? 0) : .greatestFiniteMagnitude
+        let upperBound = timelineDuration ?? .greatestFiniteMagnitude
         let targetSeconds = min(max(0, current + delta), upperBound)
-        session.player.seek(to: CMTime(seconds: targetSeconds, preferredTimescale: 600), toleranceBefore: .zero, toleranceAfter: .zero)
+        seek(to: targetSeconds)
+    }
+
+    private func seek(to seconds: Double) {
+        let clampedSeconds = PlaybackTimeline.displayCurrentTime(seconds, duration: timelineDuration)
+        displayedSeconds = clampedSeconds
+        currentSeconds = clampedSeconds
+        session.player.seek(
+            to: CMTime(seconds: clampedSeconds, preferredTimescale: 600),
+            toleranceBefore: .zero,
+            toleranceAfter: .zero
+        )
+    }
+
+    private func togglePlayback() {
+        if session.player.timeControlStatus == .playing {
+            session.player.pause()
+            isPlaying = false
+        } else {
+            session.player.play()
+            isPlaying = true
+        }
     }
 
     private func persistCurrentPosition() {
@@ -147,7 +242,8 @@ struct PlayerView: View {
 private struct NativePlayerController: UIViewControllerRepresentable {
     let player: AVPlayer
     let resumePositionSeconds: Double?
-    let onProgress: (Double) -> Void
+    let onTimeUpdate: (Double) -> Void
+    let onCheckpoint: (Double) -> Void
     let onFinish: () -> Void
     let onInterruption: (Double) -> Void
     let onFailure: (String, Double) -> Void
@@ -156,7 +252,8 @@ private struct NativePlayerController: UIViewControllerRepresentable {
         Coordinator(
             player: player,
             resumePositionSeconds: resumePositionSeconds,
-            onProgress: onProgress,
+            onTimeUpdate: onTimeUpdate,
+            onCheckpoint: onCheckpoint,
             onFinish: onFinish,
             onInterruption: onInterruption,
             onFailure: onFailure
@@ -166,7 +263,7 @@ private struct NativePlayerController: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> AVPlayerViewController {
         let controller = AVPlayerViewController()
         controller.player = player
-        controller.showsPlaybackControls = true
+        controller.showsPlaybackControls = false
         controller.allowsPictureInPicturePlayback = false
         controller.entersFullScreenWhenPlaybackBegins = false
         controller.exitsFullScreenWhenPlaybackEnds = false
@@ -190,7 +287,8 @@ private struct NativePlayerController: UIViewControllerRepresentable {
     final class Coordinator {
         private var player: AVPlayer?
         private let resumePositionSeconds: Double?
-        private let onProgress: (Double) -> Void
+        private let onTimeUpdate: (Double) -> Void
+        private let onCheckpoint: (Double) -> Void
         private let onFinish: () -> Void
         private let onInterruption: (Double) -> Void
         private let onFailure: (String, Double) -> Void
@@ -201,18 +299,21 @@ private struct NativePlayerController: UIViewControllerRepresentable {
         private var statusObservation: NSKeyValueObservation?
         private var didApplyInitialResume = false
         private var interruptionTask: Task<Void, Never>?
+        private var lastCheckpointSecond: Int = -1
 
         init(
             player: AVPlayer,
             resumePositionSeconds: Double?,
-            onProgress: @escaping (Double) -> Void,
+            onTimeUpdate: @escaping (Double) -> Void,
+            onCheckpoint: @escaping (Double) -> Void,
             onFinish: @escaping () -> Void,
             onInterruption: @escaping (Double) -> Void,
             onFailure: @escaping (String, Double) -> Void
         ) {
             self.player = player
             self.resumePositionSeconds = resumePositionSeconds
-            self.onProgress = onProgress
+            self.onTimeUpdate = onTimeUpdate
+            self.onCheckpoint = onCheckpoint
             self.onFinish = onFinish
             self.onInterruption = onInterruption
             self.onFailure = onFailure
@@ -221,12 +322,20 @@ private struct NativePlayerController: UIViewControllerRepresentable {
         func attach(to player: AVPlayer) {
             detach()
             self.player = player
-            player.currentItem?.preferredForwardBufferDuration = 6
+            player.currentItem?.preferredForwardBufferDuration = 24
             timeObserver = player.addPeriodicTimeObserver(
-                forInterval: CMTime(seconds: 5, preferredTimescale: 600),
+                forInterval: CMTime(seconds: 0.5, preferredTimescale: 600),
                 queue: .main
             ) { [weak self] time in
-                self?.onProgress(time.seconds)
+                guard let self else { return }
+                let seconds = time.seconds
+                guard seconds.isFinite else { return }
+                self.onTimeUpdate(seconds)
+                let checkpointSecond = Int(seconds.rounded(.down))
+                if checkpointSecond >= 0, checkpointSecond != self.lastCheckpointSecond, checkpointSecond % 5 == 0 {
+                    self.lastCheckpointSecond = checkpointSecond
+                    self.onCheckpoint(seconds)
+                }
             }
             finishObserver = NotificationCenter.default.addObserver(
                 forName: .AVPlayerItemDidPlayToEndTime,
@@ -274,6 +383,7 @@ private struct NativePlayerController: UIViewControllerRepresentable {
             statusObservation?.invalidate()
             statusObservation = nil
             didApplyInitialResume = false
+            lastCheckpointSecond = -1
             interruptionTask?.cancel()
             interruptionTask = nil
 
@@ -331,4 +441,16 @@ private struct NativePlayerController: UIViewControllerRepresentable {
             detach()
         }
     }
+}
+
+private struct AirPlayRoutePicker: UIViewRepresentable {
+    func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.prioritizesVideoDevices = true
+        picker.tintColor = .white
+        picker.activeTintColor = UIColor(red: 0.15, green: 0.70, blue: 0.48, alpha: 1)
+        return picker
+    }
+
+    func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
 }

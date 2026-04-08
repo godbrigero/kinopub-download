@@ -210,6 +210,101 @@ struct FolderView: View {
     }
 }
 
+struct OfflineLibraryView: View {
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack {
+                LinearGradient(
+                    colors: [
+                        Color(red: 0.04, green: 0.05, blue: 0.08),
+                        Color.black,
+                    ],
+                    startPoint: .top,
+                    endPoint: .bottom
+                )
+                .ignoresSafeArea()
+
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text("Offline")
+                                .font(.system(size: 34, weight: .bold, design: .rounded))
+                                .foregroundStyle(.white)
+                            Text("Completed phone downloads stay available here for up to 5 days.")
+                                .foregroundStyle(.white.opacity(0.68))
+                        }
+
+                        if model.offlineEntries.isEmpty {
+                            VStack(alignment: .leading, spacing: 10) {
+                                Text("No Offline Titles Yet")
+                                    .font(.headline)
+                                    .foregroundStyle(.white)
+                                Text("Start something from the Pi library and let the phone finish caching it in the foreground.")
+                                    .foregroundStyle(.white.opacity(0.68))
+                            }
+                            .padding(18)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .background(Color.white.opacity(0.08), in: RoundedRectangle(cornerRadius: 22))
+                        } else {
+                            ForEach(model.offlineEntries) { entry in
+                                Button {
+                                    model.prepareOfflinePlayback(for: entry)
+                                } label: {
+                                    OfflineVideoRow(entry: entry)
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                    .frame(width: max(0, proxy.size.width - 40), alignment: .leading)
+                    .padding(.horizontal, 20)
+                    .padding(.top, 10)
+                    .padding(.bottom, 120)
+                }
+            }
+        }
+        .navigationTitle("Offline")
+        .navigationBarTitleDisplayMode(.inline)
+        .onAppear {
+            model.refreshOfflineLibrary()
+        }
+    }
+}
+
+private struct OfflineVideoRow: View {
+    let entry: CachedVideoEntry
+
+    var body: some View {
+        HStack(spacing: 14) {
+            Image(systemName: "arrow.down.circle.fill")
+                .foregroundStyle(Color(red: 0.15, green: 0.82, blue: 0.56))
+                .font(.title3)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(entry.title)
+                    .font(.headline)
+                    .foregroundStyle(.white)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                Text(entry.relativePath)
+                    .font(.footnote)
+                    .foregroundStyle(.white.opacity(0.54))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                Text("\(ByteCountFormatter.string(fromByteCount: entry.byteSize, countStyle: .file)) · cached on this iPhone")
+                    .font(.caption)
+                    .foregroundStyle(.white.opacity(0.48))
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .padding(16)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color(red: 0.08, green: 0.16, blue: 0.18), in: RoundedRectangle(cornerRadius: 20))
+        .contentShape(RoundedRectangle(cornerRadius: 20))
+    }
+}
+
 #Preview {
     NavigationStack {
         LibraryRootView()

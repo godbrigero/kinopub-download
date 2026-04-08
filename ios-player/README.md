@@ -24,6 +24,26 @@ python3 -m mobile_worker.main serve
 
 The app advertises `_kinopub-phone._tcp` with a WebSocket listener, then uses the worker's remote endpoint to call the worker HTTP API on port `8877`.
 
+Playback is HLS-first. Tapping a movie or episode creates a `/sessions` stream immediately, and the phone starts background `/vod/assets` caching only after playback is already healthy.
+
+## Headless Tests
+
+Run the Swift and Python suites together against a real local worker:
+
+```bash
+cd /Users/godbrigero/Downloads/kinopub-download
+bash ios-player/scripts/run_local_streaming_checks.sh
+```
+
+Run only the Swift headless tests:
+
+```bash
+cd /Users/godbrigero/Downloads/kinopub-download
+xcodebuild -project ios-player/KinopubPhonePlayer.xcodeproj -scheme KinopubPhonePlayer -sdk iphonesimulator -destination "platform=iOS Simulator,name=iPhone 16e" test CODE_SIGNING_ALLOWED=NO
+```
+
+If you want the backend-backed Swift integration tests as well, set `KINOPUB_TEST_BASE_URL` to a running worker before `xcodebuild test`.
+
 ## Install On A Real iPhone
 
 The shortest guide is here:

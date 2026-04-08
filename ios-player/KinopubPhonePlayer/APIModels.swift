@@ -50,6 +50,22 @@ struct ItemDetailResponse: Decodable {
     }
 }
 
+struct PlaybackSessionResponse: Decodable {
+    let sessionID: String
+    let playlistURL: String
+    let ready: Bool
+    let bufferedSegmentCount: Int
+    let encoder: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sessionID = "session_id"
+        case playlistURL = "playlist_url"
+        case ready
+        case bufferedSegmentCount = "buffered_segment_count"
+        case encoder
+    }
+}
+
 struct MediaMetadata: Decodable {
     let container: String?
     let durationSeconds: Double?
@@ -109,6 +125,14 @@ struct VodAssetCreateRequest: Encodable {
     }
 }
 
+struct PlaybackSessionCreateRequest: Encodable {
+    let itemID: String
+
+    enum CodingKeys: String, CodingKey {
+        case itemID = "item_id"
+    }
+}
+
 struct ControlMessage: Codable, Hashable {
     let type: String
 }
@@ -118,11 +142,48 @@ enum PlaybackSource: String {
     case local
 }
 
+enum PlaybackTimeline {
+    static func displayDuration(expectedDuration: Double?, currentSeconds: Double) -> Double? {
+        if let expectedDuration, expectedDuration.isFinite, expectedDuration > 0 {
+            return max(expectedDuration, max(0, currentSeconds))
+        }
+        let currentSeconds = max(0, currentSeconds)
+        return currentSeconds > 0 ? currentSeconds : nil
+    }
+
+    static func displayCurrentTime(_ currentSeconds: Double, duration: Double?) -> Double {
+        let currentSeconds = max(0, currentSeconds)
+        guard let duration, duration.isFinite, duration > 0 else {
+            return currentSeconds
+        }
+        return min(currentSeconds, duration)
+    }
+
+    static func progress(currentSeconds: Double, duration: Double?) -> Double {
+        guard let duration, duration.isFinite, duration > 0 else {
+            return 0
+        }
+        return displayCurrentTime(currentSeconds, duration: duration) / duration
+    }
+
+    static func format(seconds: Double) -> String {
+        let totalSeconds = max(0, Int(seconds.rounded(.down)))
+        let hours = totalSeconds / 3600
+        let minutes = (totalSeconds % 3600) / 60
+        let seconds = totalSeconds % 60
+
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, seconds)
+        }
+        return String(format: "%d:%02d", minutes, seconds)
+    }
+}
+
 final class PlayerSession: ObservableObject, Identifiable {
     let id = UUID()
     let detail: ItemDetailResponse
-    let sourceSignature: String
-    let remoteStreamURL: URL?
+    var sourceSignature: String
+    @Published var remotePlaylistURL: URL?
     @Published var localFileURL: URL?
     @Published var player: AVPlayer
     @Published var resumePositionSeconds: Double?
@@ -135,14 +196,14 @@ final class PlayerSession: ObservableObject, Identifiable {
         playbackURL: URL,
         playbackSource: PlaybackSource,
         resumePositionSeconds: Double?,
-        remoteStreamURL: URL?,
+        remotePlaylistURL: URL?,
         localFileURL: URL?
     ) {
         self.detail = detail
         self.sourceSignature = sourceSignature
         self.resumePositionSeconds = resumePositionSeconds
         self.playbackSource = playbackSource
-        self.remoteStreamURL = remoteStreamURL
+        self.remotePlaylistURL = remotePlaylistURL
         self.localFileURL = localFileURL
         self.player = PlayerSession.makePlayer(for: playbackURL)
     }
@@ -155,9 +216,18 @@ final class PlayerSession: ObservableObject, Identifiable {
         localFileURL = fileURL
     }
 
+    func switchToRemote(playbackURL: URL, resumePositionSeconds: Double?) {
+        remotePlaylistURL = playbackURL
+        playbackSource = .remote
+        self.resumePositionSeconds = resumePositionSeconds
+        player.pause()
+        player = Self.makePlayer(for: playbackURL)
+    }
+
     func switchToLocal(fileURL: URL, resumePositionSeconds: Double?) {
         localFileURL = fileURL
         playbackSource = .local
+        remotePlaylistURL = nil
         self.resumePositionSeconds = resumePositionSeconds
         player.pause()
         player = Self.makePlayer(for: fileURL)

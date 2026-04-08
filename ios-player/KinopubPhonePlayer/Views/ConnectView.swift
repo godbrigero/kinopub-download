@@ -24,7 +24,7 @@ struct ConnectView: View {
                                 Text("Connect")
                                     .font(.system(size: 40, weight: .bold, design: .rounded))
                                     .foregroundStyle(.white)
-                                Text("Join the Kinopub Pi hotspot, then let Bonjour discovery find the worker and pull MP4 video for local-first playback.")
+                                Text("Join the Kinopub Pi hotspot, then let Bonjour discovery find the worker and stream over local HLS while the phone caches full copies in the background.")
                                     .font(.subheadline)
                                     .foregroundStyle(.white.opacity(0.72))
                             }
@@ -90,7 +90,8 @@ struct ConnectView: View {
                                 RequirementRow(text: "Join the iPhone to the Wi-Fi network named Kinopub Pi or your renamed Pi hotspot.")
                                 RequirementRow(text: "Allow Local Network access for the app when iOS asks.")
                                 RequirementRow(text: "If Bonjour fails, use 192.168.77.1 as the fallback host.")
-                                RequirementRow(text: "First play streams from the Pi while the iPhone saves a cached copy for 5 days.")
+                                RequirementRow(text: "Playback starts from the Pi immediately and the phone saves a full offline copy in the background.")
+                                RequirementRow(text: "Only completed phone downloads appear in the Offline tab.")
                                 RequirementRow(text: "This build is for sideloading only.")
                             }
 

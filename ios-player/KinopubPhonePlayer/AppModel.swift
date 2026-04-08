@@ -1,4 +1,74 @@
+import Combine
 import Foundation
+
+protocol ControlServing: AnyObject {
+    var onStatusText: ((String) -> Void)? { get set }
+    var onWorkerConnected: ((String) -> Void)? { get set }
+    var onWorkerDisconnected: ((String) -> Void)? { get set }
+    func start()
+    func restart()
+    func stop()
+}
+
+extension ControlServer: ControlServing {}
+
+protocol PlaybackPositionStoring: AnyObject {
+    func position(for itemID: String) -> Double?
+    func setPosition(_ seconds: Double?, for itemID: String)
+}
+
+protocol VideoCacheStoring: AnyObject {
+    func cleanupExpired()
+    func cachedFileURL(itemID: String, sourceSignature: String) -> URL?
+    func latestEntry(for itemID: String) -> CachedVideoEntry?
+    func markAccess(itemID: String, sourceSignature: String)
+    func startPartialDownload(detail: ItemDetailResponse, sourceSignature: String) throws -> URL
+    func updatePartialDownload(itemID: String, sourceSignature: String, byteSize: Int64)
+    func finalizePartialDownload(itemID: String, sourceSignature: String) throws -> URL
+    func completeEntries() -> [CachedVideoEntry]
+}
+
+typealias WorkerClientFactory = (URL) -> any WorkerServing
+
+final class UserDefaultsPlaybackPositionStore: PlaybackPositionStoring {
+    private let defaults: UserDefaults
+    private let key: String
+
+    init(defaults: UserDefaults = .standard, key: String = "playbackPositions") {
+        self.defaults = defaults
+        self.key = key
+    }
+
+    func position(for itemID: String) -> Double? {
+        positions()[itemID]
+    }
+
+    func setPosition(_ seconds: Double?, for itemID: String) {
+        var values = positions()
+        if let seconds {
+            values[itemID] = seconds
+        } else {
+            values.removeValue(forKey: itemID)
+        }
+        defaults.set(values, forKey: key)
+    }
+
+    private func positions() -> [String: Double] {
+        guard let raw = defaults.dictionary(forKey: key) else {
+            return [:]
+        }
+
+        var result: [String: Double] = [:]
+        for (key, value) in raw {
+            if let number = value as? Double {
+                result[key] = number
+            } else if let number = value as? NSNumber {
+                result[key] = number.doubleValue
+            }
+        }
+        return result
+    }
+}
 
 @MainActor
 final class AppModel: ObservableObject {
@@ -8,23 +78,43 @@ final class AppModel: ObservableObject {
     @Published var manualWorkerHost = UserDefaults.standard.string(forKey: "manualWorkerHost") ?? ""
     @Published var activeConnectionMode: String = "Bonjour Discovery"
     @Published var libraryRoot: LibraryNode?
+    @Published var offlineEntries: [CachedVideoEntry] = []
     @Published var isLoadingLibrary = false
     @Published var isPreparingPlayback = false
-    @Published var playbackPreparationMessage = "Preparing video"
+    @Published var playbackPreparationMessage = "Preparing stream"
     @Published var activeSession: PlayerSession?
     @Published var errorMessage: String?
 
-    private let controlServer = ControlServer()
-    private let cacheStore = VideoCacheStore()
+    private let controlServer: any ControlServing
+    private let cacheStore: any VideoCacheStoring
+    private let playbackPositionStore: any PlaybackPositionStoring
+    private let workerClientFactory: WorkerClientFactory
+
     private var started = false
+    private var isAppForeground = true
     private var probeTask: Task<Void, Never>?
     private var cacheTasks: [String: Task<Void, Never>] = [:]
-    private let playbackPositionsKey = "playbackPositions"
+    private var reconnectTask: Task<Void, Never>?
+    private var activePlaybackRequestID: UUID?
+    private var activePlaybackRequestItemID: String?
+
+    init(
+        controlServer: any ControlServing = ControlServer(),
+        cacheStore: any VideoCacheStoring = VideoCacheStore(),
+        playbackPositionStore: any PlaybackPositionStoring = UserDefaultsPlaybackPositionStore(),
+        workerClientFactory: @escaping WorkerClientFactory = { WorkerClient(baseURL: $0) }
+    ) {
+        self.controlServer = controlServer
+        self.cacheStore = cacheStore
+        self.playbackPositionStore = playbackPositionStore
+        self.workerClientFactory = workerClientFactory
+    }
 
     func startIfNeeded() {
         guard !started else { return }
         started = true
         cacheStore.cleanupExpired()
+        refreshOfflineLibrary()
 
         controlServer.onStatusText = { [weak self] text in
             Task { @MainActor in
@@ -51,6 +141,13 @@ final class AppModel: ObservableObject {
         controlServer.start()
         probeTask = Task { [weak self] in
             await self?.probeLoop()
+        }
+    }
+
+    func setAppIsForeground(_ isForeground: Bool) {
+        isAppForeground = isForeground
+        if !isForeground {
+            cancelCacheTasks()
         }
     }
 
@@ -99,7 +196,7 @@ final class AppModel: ObservableObject {
         defer { isLoadingLibrary = false }
 
         do {
-            let response = try await WorkerClient(baseURL: baseURL).fetchLibraryTree()
+            let response = try await workerClientFactory(baseURL).fetchLibraryTree()
             libraryRoot = response.root
             errorMessage = nil
         } catch {
@@ -108,102 +205,132 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func refreshOfflineLibrary() {
+        cacheStore.cleanupExpired()
+        offlineEntries = cacheStore.completeEntries().sorted {
+            if $0.lastAccessedAt == $1.lastAccessedAt {
+                return $0.title.localizedCaseInsensitiveCompare($1.title) == .orderedAscending
+            }
+            return $0.lastAccessedAt > $1.lastAccessedAt
+        }
+    }
+
     func preparePlayback(for node: LibraryNode) async {
+        guard let baseURL = workerBaseURL() else {
+            errorMessage = "The Pi worker is not connected."
+            return
+        }
+        if isPreparingPlayback, activePlaybackRequestItemID == node.itemID {
+            return
+        }
+
+        cancelReconnectTask()
+        let requestID = UUID()
+        activePlaybackRequestID = requestID
+        activePlaybackRequestItemID = node.itemID
         isPreparingPlayback = true
-        defer { isPreparingPlayback = false }
-        playbackPreparationMessage = "Preparing video"
+        playbackPreparationMessage = "Preparing stream"
+        defer {
+            if activePlaybackRequestID == requestID {
+                activePlaybackRequestID = nil
+                activePlaybackRequestItemID = nil
+                isPreparingPlayback = false
+            }
+        }
 
         do {
-            guard let baseURL = workerBaseURL() else {
-                throw NSError(domain: "AppModel", code: 1, userInfo: [NSLocalizedDescriptionKey: "The Pi worker is not connected."])
-            }
-
-            let client = WorkerClient(baseURL: baseURL)
+            let client = workerClientFactory(baseURL)
             let detail = try await client.fetchItemDetail(itemID: node.itemID)
+            guard activePlaybackRequestID == requestID else { return }
+            playbackPreparationMessage = "Starting stream from Pi"
+            let playbackSession = try await client.createPlaybackSession(itemID: node.itemID)
+            guard activePlaybackRequestID == requestID else { return }
 
-            if let localFileURL = cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: detail.sourceSignature) {
-                activeSession = makeLocalSession(detail: detail, fileURL: localFileURL, sourceSignature: detail.sourceSignature)
-                errorMessage = nil
-                return
-            }
-
-            playbackPreparationMessage = "Preparing full video on the Pi"
-            var asset = try await client.createVodAsset(itemID: node.itemID)
-            if !asset.ready {
-                asset = try await pollUntilVodReady(client: client, assetID: asset.assetID)
-            }
-
-            guard let remoteURL = URL(string: asset.streamURL) else {
+            guard let playlistURL = URL(string: playbackSession.playlistURL) else {
                 throw URLError(.badURL)
             }
 
-            playbackPreparationMessage = "Downloading full video to this iPhone"
-            let localFileURL = try await downloadRemoteAssetToCache(
+            let session = makeRemoteSession(
                 detail: detail,
-                sourceSignature: asset.sourceSignature,
-                remoteURL: remoteURL
+                playlistURL: playlistURL,
+                sourceSignature: detail.sourceSignature
             )
-            activeSession = makeLocalSession(
-                detail: detail,
-                fileURL: localFileURL,
-                sourceSignature: asset.sourceSignature
-            )
-            errorMessage = nil
-        } catch {
-            if let cached = cacheStore.latestEntry(for: node.itemID) {
-                activeSession = makeLocalSession(detail: cached.asItemDetail(), fileURL: cached.fileURL, sourceSignature: cached.sourceSignature)
-                errorMessage = nil
-                return
+            if let cachedURL = cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: detail.sourceSignature) {
+                session.noteCachedFile(cachedURL)
             }
+            activeSession = session
+            errorMessage = nil
+            refreshOfflineLibrary()
+        } catch {
+            guard activePlaybackRequestID == requestID else { return }
             errorMessage = error.localizedDescription
         }
     }
 
+    func prepareOfflinePlayback(for entry: CachedVideoEntry) {
+        activeSession = makeLocalSession(
+            detail: entry.asItemDetail(),
+            fileURL: entry.fileURL,
+            sourceSignature: entry.sourceSignature
+        )
+        errorMessage = nil
+    }
+
     func closePlayer() {
+        activePlaybackRequestID = nil
+        activePlaybackRequestItemID = nil
+        isPreparingPlayback = false
+        cancelReconnectTask()
         activeSession?.player.pause()
         activeSession = nil
     }
 
+    func playerViewDidDisappear(for session: PlayerSession) {
+        if activeSession?.id == session.id {
+            cancelReconnectTask()
+            activeSession = nil
+        }
+    }
+
     func savePlaybackPosition(for itemID: String, seconds: Double, duration: Double?) {
         guard seconds.isFinite else { return }
-        var positions = playbackPositions()
         let clampedSeconds = max(0, seconds)
 
         if let duration, duration.isFinite, duration > 0 {
             let finishedThreshold = max(duration - 15, duration * 0.95)
             if clampedSeconds >= finishedThreshold {
-                positions.removeValue(forKey: itemID)
-                UserDefaults.standard.set(positions, forKey: playbackPositionsKey)
+                playbackPositionStore.setPosition(nil, for: itemID)
                 return
             }
         }
 
         guard clampedSeconds >= 5 else {
-            positions.removeValue(forKey: itemID)
-            UserDefaults.standard.set(positions, forKey: playbackPositionsKey)
+            playbackPositionStore.setPosition(nil, for: itemID)
             return
         }
 
-        positions[itemID] = clampedSeconds
-        UserDefaults.standard.set(positions, forKey: playbackPositionsKey)
+        playbackPositionStore.setPosition(clampedSeconds, for: itemID)
     }
 
     func clearPlaybackPosition(for itemID: String) {
-        var positions = playbackPositions()
-        positions.removeValue(forKey: itemID)
-        UserDefaults.standard.set(positions, forKey: playbackPositionsKey)
+        playbackPositionStore.setPosition(nil, for: itemID)
     }
 
     func handlePlaybackInterruption(for session: PlayerSession, at seconds: Double) {
         guard session.isRemote else { return }
-        if let localFileURL = cacheStore.fallbackFileURL(itemID: session.detail.itemID, sourceSignature: session.sourceSignature) {
-            session.switchToLocal(fileURL: localFileURL, resumePositionSeconds: seconds)
-            errorMessage = "Connection to the Pi dropped. Continuing from the cached copy on this iPhone."
+        if switchToLocalIfAvailable(
+            for: session,
+            at: seconds,
+            message: "Connection to the Pi dropped. Continuing from the cached copy on this iPhone."
+        ) {
             return
         }
 
-        savePlaybackPosition(for: session.detail.itemID, seconds: seconds, duration: session.detail.metadata.durationSeconds)
-        errorMessage = "Connection to the Pi dropped before a full cached copy was available."
+        beginReconnect(
+            for: session,
+            at: seconds,
+            message: "Connection to the Pi dropped. Reconnecting to continue playback."
+        )
     }
 
     func handlePlaybackFailure(for session: PlayerSession, message: String, at seconds: Double) {
@@ -211,23 +338,54 @@ final class AppModel: ObservableObject {
             errorMessage = message
             return
         }
-        if let localFileURL = cacheStore.fallbackFileURL(itemID: session.detail.itemID, sourceSignature: session.sourceSignature) {
-            session.switchToLocal(fileURL: localFileURL, resumePositionSeconds: seconds)
-            errorMessage = "Remote playback failed. Continuing from the cached copy on this iPhone."
+        if switchToLocalIfAvailable(
+            for: session,
+            at: seconds,
+            message: "Remote playback failed. Continuing from the cached copy on this iPhone."
+        ) {
             return
         }
 
-        savePlaybackPosition(for: session.detail.itemID, seconds: seconds, duration: session.detail.metadata.durationSeconds)
-        errorMessage = message
+        beginReconnect(for: session, at: seconds, message: message)
     }
 
     func maybeStartCaching(for session: PlayerSession, at seconds: Double) {
         guard session.isRemote else { return }
+        guard isAppForeground else { return }
+
+        if let cachedURL = cacheStore.cachedFileURL(itemID: session.detail.itemID, sourceSignature: session.sourceSignature) {
+            session.noteCachedFile(cachedURL)
+            session.cacheDownloadStarted = true
+            refreshOfflineLibrary()
+            return
+        }
+
+        let taskKey = cacheTaskKey(itemID: session.detail.itemID, sourceSignature: session.sourceSignature)
+        if cacheTasks[taskKey] != nil {
+            session.cacheDownloadStarted = true
+            return
+        }
+
         guard !session.cacheDownloadStarted else { return }
         guard seconds >= 20 else { return }
-        guard let remoteURL = session.remoteStreamURL else { return }
         session.cacheDownloadStarted = true
-        startCachingRemoteAsset(detail: session.detail, sourceSignature: session.sourceSignature, remoteURL: remoteURL)
+        startCachingRemoteAsset(detail: session.detail, sourceSignature: session.sourceSignature)
+    }
+
+    private func makeRemoteSession(
+        detail: ItemDetailResponse,
+        playlistURL: URL,
+        sourceSignature: String
+    ) -> PlayerSession {
+        PlayerSession(
+            detail: detail,
+            sourceSignature: sourceSignature,
+            playbackURL: playlistURL,
+            playbackSource: .remote,
+            resumePositionSeconds: resumePosition(for: detail.itemID),
+            remotePlaylistURL: playlistURL,
+            localFileURL: nil
+        )
     }
 
     private func makeLocalSession(detail: ItemDetailResponse, fileURL: URL, sourceSignature: String) -> PlayerSession {
@@ -238,98 +396,154 @@ final class AppModel: ObservableObject {
             playbackURL: fileURL,
             playbackSource: .local,
             resumePositionSeconds: resumePosition(for: detail.itemID),
-            remoteStreamURL: nil,
+            remotePlaylistURL: nil,
             localFileURL: fileURL
         )
     }
 
-    private func downloadRemoteAssetToCache(
-        detail: ItemDetailResponse,
-        sourceSignature: String,
-        remoteURL: URL
-    ) async throws -> URL {
-        if let cachedURL = cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: sourceSignature) {
-            return cachedURL
+    private func switchToLocalIfAvailable(for session: PlayerSession, at seconds: Double, message: String) -> Bool {
+        guard let localFileURL = cacheStore.cachedFileURL(itemID: session.detail.itemID, sourceSignature: session.sourceSignature) else {
+            savePlaybackPosition(for: session.detail.itemID, seconds: seconds, duration: session.detail.metadata.durationSeconds)
+            return false
         }
 
-        var request = URLRequest(url: remoteURL)
-        request.timeoutInterval = 60 * 60
-        let (bytes, response) = try await URLSession.shared.bytes(for: request)
-        guard let http = response as? HTTPURLResponse, (200 ... 299).contains(http.statusCode) else {
-            throw URLError(.badServerResponse)
-        }
+        cancelReconnectTask()
+        session.switchToLocal(fileURL: localFileURL, resumePositionSeconds: seconds)
+        errorMessage = message
+        refreshOfflineLibrary()
+        return true
+    }
 
-        let localURL = try cacheStore.startPartialDownload(
-            detail: detail,
-            sourceSignature: sourceSignature
-        )
+    private func beginReconnect(for session: PlayerSession, at seconds: Double, message: String) {
+        savePlaybackPosition(for: session.detail.itemID, seconds: seconds, duration: session.detail.metadata.durationSeconds)
+        guard reconnectTask == nil else { return }
 
-        let handle = try FileHandle(forWritingTo: localURL)
-        do {
-            var buffer = Data()
-            var writtenBytes: Int64 = 0
-            var nextProgressFlush: Int64 = 512 * 1024
+        errorMessage = message
+        reconnectTask = Task { [weak self] in
+            guard let self else { return }
+            var delaySeconds = 1.0
 
-            for try await byte in bytes {
-                buffer.append(byte)
-                if buffer.count >= 64 * 1024 {
-                    try handle.write(contentsOf: buffer)
-                    writtenBytes += Int64(buffer.count)
-                    buffer.removeAll(keepingCapacity: true)
+            while !Task.isCancelled {
+                let state = await MainActor.run { () -> (shouldContinue: Bool, baseURL: URL?, resume: Double) in
+                    guard self.activeSession?.id == session.id, session.isRemote else {
+                        return (false, nil, 0)
+                    }
+                    let resume = self.resumePosition(for: session.detail.itemID) ?? max(0, seconds)
+                    return (true, self.workerBaseURL(), resume)
+                }
 
-                    if writtenBytes >= nextProgressFlush {
-                        cacheStore.updatePartialDownload(
-                            itemID: detail.itemID,
-                            sourceSignature: sourceSignature,
-                            byteSize: writtenBytes
+                guard state.shouldContinue else {
+                    await MainActor.run {
+                        self.reconnectTask = nil
+                    }
+                    return
+                }
+
+                if let cachedURL = await MainActor.run(body: {
+                    self.cacheStore.cachedFileURL(itemID: session.detail.itemID, sourceSignature: session.sourceSignature)
+                }) {
+                    await MainActor.run {
+                        session.switchToLocal(fileURL: cachedURL, resumePositionSeconds: state.resume)
+                        self.errorMessage = "Connection to the Pi dropped. Continuing from the cached copy on this iPhone."
+                        self.reconnectTask = nil
+                        self.refreshOfflineLibrary()
+                    }
+                    return
+                }
+
+                guard let baseURL = state.baseURL else {
+                    await MainActor.run {
+                        self.errorMessage = "Reconnecting to the Pi..."
+                    }
+                    try? await Task.sleep(for: .seconds(delaySeconds))
+                    delaySeconds = min(delaySeconds * 2, 15)
+                    continue
+                }
+
+                let client = await MainActor.run {
+                    self.workerClientFactory(baseURL)
+                }
+
+                do {
+                    let playbackSession = try await client.createPlaybackSession(itemID: session.detail.itemID)
+                    guard let playlistURL = URL(string: playbackSession.playlistURL) else {
+                        throw URLError(.badURL)
+                    }
+
+                    await MainActor.run {
+                        guard self.activeSession?.id == session.id else {
+                            self.reconnectTask = nil
+                            return
+                        }
+                        session.switchToRemote(playbackURL: playlistURL, resumePositionSeconds: state.resume)
+                        self.errorMessage = nil
+                        self.reconnectTask = nil
+                    }
+                    return
+                } catch is CancellationError {
+                    break
+                } catch {
+                    await MainActor.run {
+                        self.savePlaybackPosition(
+                            for: session.detail.itemID,
+                            seconds: state.resume,
+                            duration: session.detail.metadata.durationSeconds
                         )
-                        nextProgressFlush += 512 * 1024
+                        self.errorMessage = "Reconnecting to the Pi..."
+                    }
+                    try? await Task.sleep(for: .seconds(delaySeconds))
+                    delaySeconds = min(delaySeconds * 2, 15)
+                }
+            }
+
+            await MainActor.run {
+                self.reconnectTask = nil
+            }
+        }
+    }
+
+    private func startCachingRemoteAsset(detail: ItemDetailResponse, sourceSignature: String) {
+        let taskKey = cacheTaskKey(itemID: detail.itemID, sourceSignature: sourceSignature)
+        if let cachedURL = cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: sourceSignature) {
+            activeSession?.noteCachedFile(cachedURL)
+            refreshOfflineLibrary()
+            return
+        }
+        guard cacheTasks[taskKey] == nil else { return }
+
+        cacheTasks[taskKey] = Task(priority: .background) { [weak self] in
+            guard let self else { return }
+            defer {
+                Task { @MainActor in
+                    self.cacheTasks.removeValue(forKey: taskKey)
+                    if
+                        let activeSession = self.activeSession,
+                        activeSession.detail.itemID == detail.itemID,
+                        self.cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: sourceSignature) == nil
+                    {
+                        activeSession.cacheDownloadStarted = false
                     }
                 }
             }
 
-            if !buffer.isEmpty {
-                try handle.write(contentsOf: buffer)
-                writtenBytes += Int64(buffer.count)
-            }
-
-            cacheStore.updatePartialDownload(
-                itemID: detail.itemID,
-                sourceSignature: sourceSignature,
-                byteSize: writtenBytes
-            )
-        } catch {
-            try? handle.close()
-            throw error
-        }
-
-        try handle.close()
-        return try cacheStore.finalizePartialDownload(
-            itemID: detail.itemID,
-            sourceSignature: sourceSignature
-        )
-    }
-
-    private func startCachingRemoteAsset(detail: ItemDetailResponse, sourceSignature: String, remoteURL: URL) {
-        let taskKey = "\(detail.itemID)|\(sourceSignature)"
-        if cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: sourceSignature) != nil {
-            if let activeSession, activeSession.detail.itemID == detail.itemID {
-                activeSession.noteCachedFile(cacheStore.cachedFileURL(itemID: detail.itemID, sourceSignature: sourceSignature)!)
-            }
-            return
-        }
-        if cacheTasks[taskKey] != nil {
-            return
-        }
-
-        cacheTasks[taskKey] = Task { [weak self] in
-            defer {
-                Task { @MainActor in
-                    self?.cacheTasks.removeValue(forKey: taskKey)
-                }
-            }
-
             do {
+                guard let baseURL = await MainActor.run(body: { self.workerBaseURL() }) else {
+                    throw URLError(.cannotFindHost)
+                }
+                let client = await MainActor.run {
+                    self.workerClientFactory(baseURL)
+                }
+
+                var asset = try await client.createVodAsset(itemID: detail.itemID)
+                if !asset.ready {
+                    asset = try await Self.pollUntilVodReady(client: client, assetID: asset.assetID)
+                }
+
+                try Task.checkCancellation()
+                guard let remoteURL = URL(string: asset.streamURL) else {
+                    throw URLError(.badURL)
+                }
+
                 var request = URLRequest(url: remoteURL)
                 request.timeoutInterval = 60 * 60
                 let (bytes, response) = try await URLSession.shared.bytes(for: request)
@@ -338,10 +552,9 @@ final class AppModel: ObservableObject {
                 }
 
                 let localURL = try await MainActor.run {
-                    guard let self else { throw URLError(.unknown) }
-                    return try self.cacheStore.startPartialDownload(
+                    try self.cacheStore.startPartialDownload(
                         detail: detail,
-                        sourceSignature: sourceSignature
+                        sourceSignature: asset.sourceSignature
                     )
                 }
 
@@ -355,6 +568,7 @@ final class AppModel: ObservableObject {
                 var nextProgressFlush: Int64 = 512 * 1024
 
                 for try await byte in bytes {
+                    try Task.checkCancellation()
                     buffer.append(byte)
                     if buffer.count >= 64 * 1024 {
                         try handle.write(contentsOf: buffer)
@@ -364,9 +578,9 @@ final class AppModel: ObservableObject {
                         if writtenBytes >= nextProgressFlush {
                             let progressBytes = writtenBytes
                             await MainActor.run {
-                                self?.cacheStore.updatePartialDownload(
+                                self.cacheStore.updatePartialDownload(
                                     itemID: detail.itemID,
-                                    sourceSignature: sourceSignature,
+                                    sourceSignature: asset.sourceSignature,
                                     byteSize: progressBytes
                                 )
                             }
@@ -377,26 +591,35 @@ final class AppModel: ObservableObject {
 
                 if !buffer.isEmpty {
                     try handle.write(contentsOf: buffer)
+                    writtenBytes += Int64(buffer.count)
                 }
 
                 try await MainActor.run {
-                    guard let self else { throw URLError(.unknown) }
+                    self.cacheStore.updatePartialDownload(
+                        itemID: detail.itemID,
+                        sourceSignature: asset.sourceSignature,
+                        byteSize: writtenBytes
+                    )
                     let finalURL = try self.cacheStore.finalizePartialDownload(
                         itemID: detail.itemID,
-                        sourceSignature: sourceSignature
+                        sourceSignature: asset.sourceSignature
                     )
                     if let activeSession = self.activeSession, activeSession.detail.itemID == detail.itemID {
                         activeSession.noteCachedFile(finalURL)
                     }
+                    self.refreshOfflineLibrary()
                 }
+            } catch is CancellationError {
+                return
             } catch {
-                // Leave remote playback alone; if the connection drops later, the player will fall back only if a cached file exists.
+                return
             }
         }
     }
 
-    private func pollUntilVodReady(client: WorkerClient, assetID: String) async throws -> VodAssetResponse {
+    private static func pollUntilVodReady(client: any WorkerServing, assetID: String) async throws -> VodAssetResponse {
         for _ in 0 ..< 120 {
+            try Task.checkCancellation()
             let status = try await client.fetchVodAssetStatus(assetID: assetID)
             if status.ready {
                 return status
@@ -407,7 +630,34 @@ final class AppModel: ObservableObject {
             try await Task.sleep(for: .seconds(1))
         }
 
-        throw NSError(domain: "WorkerClient", code: 504, userInfo: [NSLocalizedDescriptionKey: "Timed out preparing the video for playback."])
+        throw NSError(
+            domain: "WorkerClient",
+            code: 504,
+            userInfo: [NSLocalizedDescriptionKey: "Timed out preparing the video for background caching."]
+        )
+    }
+
+    private func cacheTaskKey(itemID: String, sourceSignature: String) -> String {
+        "\(itemID)|\(sourceSignature)"
+    }
+
+    private func cancelCacheTasks() {
+        for task in cacheTasks.values {
+            task.cancel()
+        }
+        cacheTasks.removeAll()
+        if
+            let activeSession,
+            activeSession.isRemote,
+            cacheStore.cachedFileURL(itemID: activeSession.detail.itemID, sourceSignature: activeSession.sourceSignature) == nil
+        {
+            activeSession.cacheDownloadStarted = false
+        }
+    }
+
+    private func cancelReconnectTask() {
+        reconnectTask?.cancel()
+        reconnectTask = nil
     }
 
     private func candidateHosts() -> [String] {
@@ -467,29 +717,15 @@ final class AppModel: ObservableObject {
         return nil
     }
 
-    private func playbackPositions() -> [String: Double] {
-        guard let raw = UserDefaults.standard.dictionary(forKey: playbackPositionsKey) else {
-            return [:]
-        }
-        var result: [String: Double] = [:]
-        for (key, value) in raw {
-            if let number = value as? Double {
-                result[key] = number
-            } else if let number = value as? NSNumber {
-                result[key] = number.doubleValue
-            }
-        }
-        return result
-    }
-
     private func resumePosition(for itemID: String) -> Double? {
-        let position = playbackPositions()[itemID]
-        guard let position, position >= 5 else { return nil }
+        guard let position = playbackPositionStore.position(for: itemID), position >= 5 else {
+            return nil
+        }
         return position
     }
 }
 
-private struct CachedVideoEntry: Codable {
+struct CachedVideoEntry: Codable, Hashable, Identifiable {
     let itemID: String
     let sourceSignature: String
     let localFilePath: String
@@ -502,6 +738,10 @@ private struct CachedVideoEntry: Codable {
     let relativePath: String
     let fileName: String
     let durationSeconds: Double?
+
+    var id: String {
+        "\(itemID)|\(sourceSignature)"
+    }
 
     var fileURL: URL {
         URL(fileURLWithPath: localFilePath)
@@ -527,7 +767,7 @@ private struct CachedVideoEntry: Codable {
     }
 }
 
-private final class VideoCacheStore {
+final class VideoCacheStore: VideoCacheStoring {
     private let fileManager = FileManager.default
     private let ttlSeconds: Double = 5 * 24 * 60 * 60
     private let rootDirectory: URL
@@ -568,33 +808,12 @@ private final class VideoCacheStore {
         return entry.fileURL
     }
 
-    func fallbackFileURL(itemID: String, sourceSignature: String) -> URL? {
-        cleanupExpired()
-        let key = cacheKey(itemID: itemID, sourceSignature: sourceSignature)
-        guard var entry = entries[key], fileManager.fileExists(atPath: entry.localFilePath) else {
-            removeEntry(key)
-            return nil
-        }
-        let fileSize = (try? URL(fileURLWithPath: entry.localFilePath).resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard fileSize > 256 * 1024 else {
-            return nil
-        }
-        let now = Date().timeIntervalSince1970
-        entry.lastAccessedAt = now
-        entry.expiresAt = now + ttlSeconds
-        entry.byteSize = Int64(fileSize)
-        entries[key] = entry
-        saveManifest()
-        return entry.fileURL
-    }
-
     func latestEntry(for itemID: String) -> CachedVideoEntry? {
         cleanupExpired()
-        let matching = entries.values
+        return entries.values
             .filter { $0.itemID == itemID && fileManager.fileExists(atPath: $0.localFilePath) }
             .sorted { $0.lastAccessedAt > $1.lastAccessedAt }
-        guard let entry = matching.first else { return nil }
-        return entry
+            .first
     }
 
     func markAccess(itemID: String, sourceSignature: String) {
@@ -608,7 +827,7 @@ private final class VideoCacheStore {
         if fileManager.fileExists(atPath: fileURL.path) {
             try fileManager.removeItem(at: fileURL)
         }
-        fileManager.createFile(atPath: fileURL.path, contents: nil)
+        _ = fileManager.createFile(atPath: fileURL.path, contents: nil)
 
         let now = Date().timeIntervalSince1970
         entries[key] = CachedVideoEntry(
@@ -657,10 +876,16 @@ private final class VideoCacheStore {
         return fileURL
     }
 
+    func completeEntries() -> [CachedVideoEntry] {
+        cleanupExpired()
+        return entries.values
+            .filter { $0.isComplete && fileManager.fileExists(atPath: $0.localFilePath) }
+    }
+
     func cleanupExpired() {
         let now = Date().timeIntervalSince1970
         let expiredKeys = entries
-            .filter { key, entry in
+            .filter { _, entry in
                 entry.expiresAt <= now || !fileManager.fileExists(atPath: entry.localFilePath)
             }
             .map(\.key)

@@ -18,6 +18,8 @@ python3 -m mobile_worker.main serve
 
 The worker serves HTTP on port `8877` by default. In Raspberry Pi mode it also advertises `_kinopub-worker._tcp` over Bonjour so the iPhone app can discover it on the Pi hotspot.
 
+Playback uses `POST /sessions` as the primary HLS contract. `POST /vod/assets` remains available for background full-file phone caching after playback has already started.
+
 ## API
 
 - `GET /health`
@@ -26,6 +28,25 @@ The worker serves HTTP on port `8877` by default. In Raspberry Pi mode it also a
 - `POST /sessions`
 - `GET /sessions/{session_id}/master.m3u8`
 - `GET /sessions/{session_id}/segments/{segment_name}`
+- `POST /vod/assets`
+- `GET /vod/assets/{asset_id}/status`
+- `GET /vod/assets/{asset_id}`
+
+## Tests
+
+Run the worker test suite:
+
+```bash
+cd /Users/godbrigero/Downloads/kinopub-download/mobile_worker
+pytest -q tests
+```
+
+Run the combined backend plus headless Swift verification:
+
+```bash
+cd /Users/godbrigero/Downloads/kinopub-download
+bash ios-player/scripts/run_local_streaming_checks.sh
+```
 
 ## Raspberry Pi Mode
 
