@@ -585,11 +585,41 @@
     return tracks;
   }
 
-  function audioTextMatches(text, audioPattern) {
+  function normalizeAudioText(text) {
+    return String(text || "")
+      .replace(/[\[\](){}]/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .toLowerCase();
+  }
+
+  function audioLabelMatches(text, audioLabel) {
+    const normalizedText = normalizeAudioText(text);
+    const normalizedLabel = normalizeAudioText(audioLabel);
+    return Boolean(normalizedLabel) && normalizedText === normalizedLabel;
+  }
+
+  function compileAudioPattern(audioPattern) {
     if (!audioPattern) return false;
-    const regex = new RegExp(audioPattern, "i");
+    const source = String(audioPattern).replace(/^\(\?i\)/, "");
+    try {
+      return new RegExp(source, "i");
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function audioTextMatches(text, audioPattern, options = {}) {
+    if (!audioPattern) return false;
+    const regex = compileAudioPattern(audioPattern);
+    if (!regex) {
+      return false;
+    }
     if (regex.test(text)) {
       return true;
+    }
+    if (!options.allowHeuristic) {
+      return false;
     }
     const lowered = text.toLowerCase();
     const hasOriginal = lowered.includes("оригинал") || lowered.includes("original");
@@ -601,7 +631,7 @@
     return hasOriginal && hasEnglish;
   }
 
-  function enableAudioTrack(audioPattern) {
+  function enableAudioTrack(audioPattern, audioLabel) {
     const itemId = parseItemId();
     const player = readPlayer();
     const tracks = Array.from(player?.audioTracks || player?.audioTracksList || []);
@@ -609,12 +639,22 @@
       return null;
     }
 
-    let selectedIndex = tracks.findIndex((track) => {
-      const combined = `${track?.label || ""} ${track?.language || ""}`.trim();
-      return audioTextMatches(combined, audioPattern);
-    });
+    const requestedLabel = String(audioLabel || "").trim();
+    let selectedIndex = requestedLabel
+      ? tracks.findIndex((track) => {
+          const combined = `${track?.label || ""} ${track?.language || ""}`.trim();
+          return audioLabelMatches(combined, requestedLabel);
+        })
+      : -1;
 
     if (selectedIndex < 0) {
+      selectedIndex = tracks.findIndex((track) => {
+        const combined = `${track?.label || ""} ${track?.language || ""}`.trim();
+        return audioTextMatches(combined, audioPattern, { allowHeuristic: !requestedLabel });
+      });
+    }
+
+    if (selectedIndex < 0 && !requestedLabel) {
       selectedIndex = tracks.findIndex((track) => {
         const combined = `${track?.label || ""} ${track?.language || ""}`.toLowerCase();
         return combined.includes("eng") || combined.includes("english");
@@ -647,7 +687,7 @@
     return selected || null;
   }
 
-  async function selectAudioViaSettings(audioPattern) {
+  async function selectAudioViaSettings(audioPattern, audioLabel) {
     const settingsButton = document.querySelector(".btn-settings");
     if (!(settingsButton instanceof HTMLElement)) {
       return null;
@@ -666,16 +706,52 @@
     await sleep(350);
 
     const options = Array.from(document.querySelectorAll("#settingsBody .settings-option"));
-    const match = options.find((node) => audioTextMatches(String(node.textContent || ""), audioPattern));
+    const requestedLabel = String(audioLabel || "").trim();
+    const beforeCurrent = readAudioTracks().find((track) => track.selected) || null;
+    const beforeIndex = beforeCurrent && Number.isFinite(Number(beforeCurrent.index))
+      ? Number(beforeCurrent.index)
+      : null;
+    const match =
+      (requestedLabel
+        ? options.find((node) => audioLabelMatches(String(node.textContent || ""), requestedLabel))
+        : null) ||
+      options.find((node) =>
+        audioTextMatches(String(node.textContent || ""), audioPattern, { allowHeuristic: !requestedLabel })
+      );
     if (!(match instanceof HTMLElement)) {
       return null;
     }
 
     match.click();
-    await sleep(500);
-    const current = readAudioTracks().find((track) => track.selected) || null;
-    if (current) {
+    const deadline = Date.now() + 1200;
+    let current = readAudioTracks().find((track) => track.selected) || null;
+    while (Date.now() < deadline) {
+      current = readAudioTracks().find((track) => track.selected) || null;
+      const currentIndex = current && Number.isFinite(Number(current.index))
+        ? Number(current.index)
+        : null;
+      const currentSummary = current ? `${current.label || ""} ${current.language || ""}`.trim() : "";
+      if (
+        current &&
+        (!requestedLabel ||
+          audioLabelMatches(currentSummary, requestedLabel) ||
+          (beforeIndex !== null && currentIndex !== null && currentIndex !== beforeIndex))
+      ) {
+        return current;
+      }
+      await sleep(150);
+    }
+
+    if (current && !requestedLabel) {
       return current;
+    }
+    if (requestedLabel) {
+      return {
+        index: null,
+        label: String(match.textContent || "").replace(/\s+/g, " ").trim(),
+        language: "",
+        selected: true,
+      };
     }
     return {
       index: null,
@@ -685,13 +761,18 @@
     };
   }
 
-  async function ensurePreferredAudio(audioPattern) {
+  async function ensurePreferredAudio(audioPattern, audioLabel) {
     await waitForAudioTracks(8000);
 
+    const requestedLabel = String(audioLabel || "").trim();
     const current = readAudioTracks().find((track) => track.selected) || null;
     if (current) {
       const summary = `${current.label || ""} ${current.language || ""}`.trim();
-      if (!audioPattern || audioTextMatches(summary, audioPattern)) {
+      if (
+        (!requestedLabel && !audioPattern) ||
+        (requestedLabel && audioLabelMatches(summary, requestedLabel)) ||
+        (!requestedLabel && audioTextMatches(summary, audioPattern, { allowHeuristic: true }))
+      ) {
         return current;
       }
     }
@@ -700,16 +781,26 @@
       return current;
     }
 
-    const selectedByTrack = enableAudioTrack(audioPattern);
+    if (requestedLabel) {
+      const selectedByMenu = await selectAudioViaSettings(audioPattern, requestedLabel);
+      if (selectedByMenu) {
+        await sleep(400);
+        return selectedByMenu;
+      }
+    }
+
+    const selectedByTrack = enableAudioTrack(audioPattern, requestedLabel);
     if (selectedByTrack) {
       await sleep(400);
       return readAudioTracks().find((track) => track.selected) || selectedByTrack;
     }
 
-    const selectedByMenu = await selectAudioViaSettings(audioPattern);
-    if (selectedByMenu) {
-      await sleep(400);
-      return readAudioTracks().find((track) => track.selected) || selectedByMenu;
+    if (!requestedLabel) {
+      const selectedByMenu = await selectAudioViaSettings(audioPattern, "");
+      if (selectedByMenu) {
+        await sleep(400);
+        return readAudioTracks().find((track) => track.selected) || selectedByMenu;
+      }
     }
 
     return current;
@@ -731,9 +822,13 @@
     return { preview };
   }
 
-  async function prepareDownload(audioPattern) {
+  async function prepareDownload(audioPattern, audioLabel) {
+    const requestedAudioLabel = String(audioLabel || "").trim();
     await nudgePlayback();
-    const selectedTrack = await ensurePreferredAudio(audioPattern);
+    const selectedTrack = await ensurePreferredAudio(audioPattern, requestedAudioLabel);
+    if (requestedAudioLabel && !selectedTrack) {
+      throw new Error(`Could not resolve selected audio track: ${requestedAudioLabel}`);
+    }
     await nudgePlayback();
     await sleep(1200);
 
@@ -743,7 +838,7 @@
     if (settingsLabels.length) {
       preview.audio_tracks = settingsLabels;
     }
-    preview.audio_label = selectedAudioLabel(selectedTrack);
+    preview.audio_label = requestedAudioLabel || selectedAudioLabel(selectedTrack);
     preview.manifest_url = manifestUrl;
     preview.manifest_candidates = knownManifestCandidates();
     pauseMedia();
@@ -756,7 +851,7 @@
       user_agent: navigator.userAgent,
       selected_audio_index:
         selectedTrack && Number.isFinite(Number(selectedTrack.index)) ? Number(selectedTrack.index) : null,
-      selected_audio_label: selectedAudioLabel(selectedTrack),
+      selected_audio_label: requestedAudioLabel || selectedAudioLabel(selectedTrack),
     };
   }
 
@@ -770,7 +865,7 @@
     }
 
     if (type === "prepare_download") {
-      prepareDownload(message.audioPattern)
+      prepareDownload(message.audioPattern, message.audioLabel)
         .then(sendResponse)
         .catch((error) => sendResponse({ error: String(error?.message || error) }));
       return true;

@@ -411,6 +411,7 @@ async function submitCurrentPage() {
       type: "prepare-tab-download",
       tabId: state.activeTab.id,
       audioPattern,
+      audioLabel: selectedAudioLabel,
     });
 
     if (response?.error) {

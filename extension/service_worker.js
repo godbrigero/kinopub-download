@@ -246,8 +246,12 @@ async function inspectTab(tabId) {
 }
 
 
-async function prepareTabDownloadAttempt(tabId, audioPattern, options = {}) {
+async function prepareTabDownloadAttempt(tabId, audioRequest, options = {}) {
   const { reloadFirst = false } = options;
+  const request =
+    audioRequest && typeof audioRequest === "object"
+      ? audioRequest
+      : { pattern: String(audioRequest || ""), label: "" };
   state.captureByTab.set(tabId, { manifests: new Map(), startedAt: Date.now() });
 
   try {
@@ -258,7 +262,11 @@ async function prepareTabDownloadAttempt(tabId, audioPattern, options = {}) {
     await ensureTabHelper(tabId);
     const response = await sendTabCommand(
       tabId,
-      { type: "prepare_download", audioPattern: audioPattern || "" },
+      {
+        type: "prepare_download",
+        audioPattern: request.pattern || "",
+        audioLabel: request.label || "",
+      },
       30000
     );
     const preview = response.preview || {};
@@ -316,9 +324,9 @@ async function prepareTabDownloadAttempt(tabId, audioPattern, options = {}) {
 }
 
 
-async function prepareTabDownload(tabId, audioPattern) {
+async function prepareTabDownload(tabId, audioRequest) {
   try {
-    return await prepareTabDownloadAttempt(tabId, audioPattern, { reloadFirst: false });
+    return await prepareTabDownloadAttempt(tabId, audioRequest, { reloadFirst: false });
   } catch (error) {
     const message = String(error?.message || error);
     if (!message.includes("No manifest request was captured for this page")) {
@@ -326,7 +334,7 @@ async function prepareTabDownload(tabId, audioPattern) {
     }
   }
 
-  return await prepareTabDownloadAttempt(tabId, audioPattern, { reloadFirst: true });
+  return await prepareTabDownloadAttempt(tabId, audioRequest, { reloadFirst: true });
 }
 
 
@@ -339,7 +347,10 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   }
 
   if (message?.type === "prepare-tab-download") {
-    prepareTabDownload(Number(message.tabId), String(message.audioPattern || ""))
+    prepareTabDownload(Number(message.tabId), {
+      pattern: String(message.audioPattern || ""),
+      label: String(message.audioLabel || ""),
+    })
       .then(sendResponse)
       .catch((error) => sendResponse({ error: String(error?.message || error) }));
     return true;

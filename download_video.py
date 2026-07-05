@@ -10,6 +10,7 @@ import shutil
 import sys
 import time
 import urllib.parse
+import urllib.request
 import zipfile
 from collections import deque
 from dataclasses import dataclass, field
@@ -314,24 +315,341 @@ def build_headers_block(headers: dict[str, str]) -> str:
     return "\r\n".join(lines) + "\r\n"
 
 
+def split_hls_attribute_list(value: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    quoted = False
+
+    for char in value:
+        if char == '"':
+            quoted = not quoted
+            current.append(char)
+            continue
+        if char == "," and not quoted:
+            part = "".join(current).strip()
+            if part:
+                parts.append(part)
+            current = []
+            continue
+        current.append(char)
+
+    part = "".join(current).strip()
+    if part:
+        parts.append(part)
+    return parts
+
+
+def parse_hls_attribute_list(value: str) -> tuple[dict[str, str], list[str]]:
+    attrs: dict[str, str] = {}
+    order: list[str] = []
+    for part in split_hls_attribute_list(value):
+        if "=" not in part:
+            continue
+        key, raw_value = part.split("=", 1)
+        key = key.strip().upper()
+        if not key:
+            continue
+        parsed_value = raw_value.strip()
+        if len(parsed_value) >= 2 and parsed_value[0] == '"' and parsed_value[-1] == '"':
+            parsed_value = parsed_value[1:-1]
+        attrs[key] = parsed_value
+        order.append(key)
+    return attrs, order
+
+
+def quote_hls_attribute(value: str) -> str:
+    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def format_hls_attribute_list(attrs: dict[str, str], order: list[str]) -> str:
+    keys = list(dict.fromkeys([*order, *attrs.keys()]))
+    parts: list[str] = []
+    for key in keys:
+        if key not in attrs:
+            continue
+        value = attrs[key]
+        if key in {"DEFAULT", "AUTOSELECT", "FORCED"} or re.fullmatch(r"\d+(?:\.\d+)?", value):
+            parts.append(f"{key}={value}")
+        else:
+            parts.append(f"{key}={quote_hls_attribute(value)}")
+    return ",".join(parts)
+
+
+def normalize_audio_match_text(value: str | None) -> str:
+    text = clean_text(value).lower()
+    replacements = {
+        "english": "en",
+        "eng": "en",
+        "английский": "en",
+        "английская": "en",
+        "англ": "en",
+        "russian": "ru",
+        "rus": "ru",
+        "русский": "ru",
+        "русская": "ru",
+        "рус": "ru",
+        "original": "orig",
+        "оригинал": "orig",
+    }
+    for source, replacement in replacements.items():
+        text = re.sub(rf"\b{re.escape(source)}\b", replacement, text)
+    text = re.sub(r"[\[\](){},;:/\\|._-]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    return text
+
+
+def audio_menu_number(value: str | None) -> int | None:
+    match = re.match(r"^\s*0*(\d+)[.)]\s+", clean_text(value))
+    return int(match.group(1)) if match else None
+
+
+def strip_audio_menu_number(value: str | None) -> str:
+    return re.sub(r"^\s*0*\d+[.)]\s+", "", clean_text(value)).strip()
+
+
+def audio_match_candidates(attrs: dict[str, str]) -> list[str]:
+    name = clean_text(attrs.get("NAME"))
+    language = clean_text(attrs.get("LANGUAGE"))
+    group_id = clean_text(attrs.get("GROUP-ID"))
+    candidates = [
+        name,
+        language,
+        group_id,
+        " ".join(part for part in [name, language] if part),
+        f"{name} [{language}]" if name and language else "",
+        f"{name} ({language})" if name and language else "",
+    ]
+    return unique_strings(candidates)
+
+
+def audio_rendition_score(attrs: dict[str, str], selected_audio_label: str) -> int:
+    requested = normalize_audio_match_text(selected_audio_label)
+    requested_without_number = normalize_audio_match_text(strip_audio_menu_number(selected_audio_label))
+    if not requested:
+        return 0
+
+    normalized_candidates = [normalize_audio_match_text(candidate) for candidate in audio_match_candidates(attrs)]
+    if requested in normalized_candidates:
+        return 120
+
+    normalized_candidates_without_numbers = [
+        normalize_audio_match_text(strip_audio_menu_number(candidate))
+        for candidate in audio_match_candidates(attrs)
+    ]
+    if requested_without_number and requested_without_number in normalized_candidates_without_numbers:
+        return 90
+
+    combined = normalize_audio_match_text(" ".join(audio_match_candidates(attrs)))
+    combined_without_numbers = normalize_audio_match_text(strip_audio_menu_number(combined))
+    requested_tokens = [token for token in requested_without_number.split(" ") if token]
+    if requested_tokens and all(token in combined.split(" ") for token in requested_tokens):
+        return 80
+    if requested_tokens and all(token in combined_without_numbers.split(" ") for token in requested_tokens):
+        return 70
+
+    if combined and (requested in combined or combined in requested):
+        return 60
+    if requested_without_number and combined_without_numbers and (
+        requested_without_number in combined_without_numbers or combined_without_numbers in requested_without_number
+    ):
+        return 50
+
+    return 0
+
+
+def hls_tag_name(line: str) -> str:
+    return line.split(":", 1)[0].strip().upper()
+
+
+def absolutize_hls_uri(master_url: str, uri: str) -> str:
+    return urllib.parse.urljoin(master_url, uri)
+
+
+def absolutize_tag_uri(line: str, master_url: str) -> str:
+    if ":" not in line or "URI=" not in line:
+        return line
+    tag, raw_attrs = line.split(":", 1)
+    attrs, order = parse_hls_attribute_list(raw_attrs)
+    if "URI" not in attrs:
+        return line
+    attrs["URI"] = absolutize_hls_uri(master_url, attrs["URI"])
+    return f"{tag}:{format_hls_attribute_list(attrs, order)}"
+
+
+def fetch_text_url(url: str, headers: dict[str, str]) -> str:
+    request = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        data = response.read()
+    return data.decode("utf-8", errors="replace")
+
+
+def rewrite_hls_manifest_for_audio(
+    manifest_url: str,
+    headers: dict[str, str],
+    selected_audio_label: str | None,
+    selected_audio_index: int | None,
+    work_dir: Path,
+) -> tuple[str, int | None, str | None]:
+    label = clean_text(selected_audio_label)
+    if not label:
+        return manifest_url, selected_audio_index, None
+    if not manifest_url.lower().split("?", 1)[0].endswith(".m3u8"):
+        if selected_audio_index is None:
+            raise RuntimeError(f"Selected audio '{label}' cannot be mapped without an HLS manifest.")
+        return manifest_url, selected_audio_index, None
+
+    text = fetch_text_url(manifest_url, headers)
+    lines = text.splitlines()
+    audio_entries: list[tuple[int, dict[str, str], list[str], int]] = []
+
+    for line_number, line in enumerate(lines):
+        if hls_tag_name(line) != "#EXT-X-MEDIA" or ":" not in line:
+            continue
+        _tag, raw_attrs = line.split(":", 1)
+        attrs, order = parse_hls_attribute_list(raw_attrs)
+        if clean_text(attrs.get("TYPE")).upper() != "AUDIO":
+            continue
+        score = audio_rendition_score(attrs, label)
+        audio_entries.append((line_number, attrs, order, score))
+
+    if not audio_entries:
+        if selected_audio_index is None:
+            raise RuntimeError(f"Selected audio '{label}' cannot be mapped because the HLS manifest has no audio renditions.")
+        return manifest_url, selected_audio_index, None
+
+    scored_entries = [entry for entry in audio_entries if entry[3] > 0]
+    if not scored_entries:
+        available = ", ".join(
+            candidate
+            for _line_number, attrs, _order, _score in audio_entries
+            for candidate in [clean_text(attrs.get("NAME")) or clean_text(attrs.get("LANGUAGE"))]
+            if candidate
+        )
+        raise RuntimeError(
+            f"Selected audio '{label}' was not found in the HLS manifest"
+            + (f". Available manifest audio: {available}" if available else ".")
+        )
+
+    best_score = max(entry[3] for entry in scored_entries)
+    best_entries = [entry for entry in scored_entries if entry[3] == best_score]
+    selected_entry = best_entries[0]
+    if len(best_entries) > 1:
+        ordinal = audio_menu_number(label)
+        if ordinal is not None and 1 <= ordinal <= len(audio_entries):
+            ordinal_entry = audio_entries[ordinal - 1]
+            if ordinal_entry[3] > 0:
+                selected_entry = ordinal_entry
+            else:
+                raise RuntimeError(f"Selected audio '{label}' did not match manifest audio entry {ordinal}.")
+        else:
+            available = ", ".join(
+                candidate
+                for _line_number, attrs, _order, _score in audio_entries
+                for candidate in [clean_text(attrs.get("NAME")) or clean_text(attrs.get("LANGUAGE"))]
+                if candidate
+            )
+            raise RuntimeError(
+                f"Selected audio '{label}' matched multiple HLS audio renditions"
+                + (f": {available}" if available else ".")
+            )
+
+    selected_line_number, selected_attrs, selected_order, _score = selected_entry
+    selected_group_id = clean_text(selected_attrs.get("GROUP-ID"))
+    rewritten_lines: list[str] = []
+    skip_next_uri = False
+
+    for line_number, line in enumerate(lines):
+        if not line.strip():
+            rewritten_lines.append(line)
+            continue
+
+        if line.startswith("#"):
+            if hls_tag_name(line) == "#EXT-X-I-FRAME-STREAM-INF":
+                continue
+
+            if hls_tag_name(line) == "#EXT-X-MEDIA" and ":" in line:
+                tag, raw_attrs = line.split(":", 1)
+                attrs, order = parse_hls_attribute_list(raw_attrs)
+                media_type = clean_text(attrs.get("TYPE")).upper()
+                if media_type == "SUBTITLES":
+                    continue
+                if media_type == "AUDIO":
+                    if line_number != selected_line_number:
+                        continue
+                    attrs["DEFAULT"] = "YES"
+                    attrs["AUTOSELECT"] = "YES"
+                    if "URI" in attrs:
+                        attrs["URI"] = absolutize_hls_uri(manifest_url, attrs["URI"])
+                    rewritten_lines.append(f"{tag}:{format_hls_attribute_list(attrs, order)}")
+                    continue
+
+            if hls_tag_name(line) == "#EXT-X-STREAM-INF" and ":" in line:
+                tag, raw_attrs = line.split(":", 1)
+                attrs, order = parse_hls_attribute_list(raw_attrs)
+                variant_audio_group = clean_text(attrs.get("AUDIO"))
+                if selected_group_id and variant_audio_group and variant_audio_group != selected_group_id:
+                    skip_next_uri = True
+                    continue
+                attrs.pop("SUBTITLES", None)
+                rewritten_lines.append(f"{tag}:{format_hls_attribute_list(attrs, order)}")
+                continue
+
+            rewritten_lines.append(absolutize_tag_uri(line, manifest_url))
+            continue
+
+        if skip_next_uri:
+            skip_next_uri = False
+            continue
+
+        rewritten_lines.append(absolutize_hls_uri(manifest_url, line.strip()))
+
+    if selected_group_id:
+        normalized_group = normalize_audio_match_text(selected_group_id)
+        has_selected_group_variant = any(
+            hls_tag_name(line) == "#EXT-X-STREAM-INF"
+            and ":" in line
+            and normalize_audio_match_text(parse_hls_attribute_list(line.split(":", 1)[1])[0].get("AUDIO")) == normalized_group
+            for line in rewritten_lines
+        )
+        if not has_selected_group_variant:
+            if selected_audio_index is None:
+                raise RuntimeError(f"Selected audio '{label}' cannot be mapped to a playable HLS variant.")
+            return manifest_url, selected_audio_index, None
+
+    work_dir.mkdir(parents=True, exist_ok=True)
+    rewritten_path = work_dir / f"selected-audio-{uuid4().hex}.m3u8"
+    rewritten_path.write_text("\n".join(rewritten_lines) + "\n", encoding="utf-8")
+    return str(rewritten_path), 0, f"Using HLS audio rendition: {label}"
+
+
 def build_ffmpeg_args(
     manifest_url: str,
     output_path: Path,
     headers_block: str,
     selected_audio_index: int | None,
 ) -> list[str]:
+    local_manifest = not is_http_url(manifest_url)
     args = [
         "-hide_banner",
         "-loglevel",
         "info",
         "-y",
-        "-headers",
-        headers_block,
+    ]
+
+    if local_manifest:
+        args.extend([
+            "-protocol_whitelist",
+            "file,http,https,tcp,tls,crypto,data",
+        ])
+    else:
+        args.extend(["-headers", headers_block])
+
+    args.extend([
         "-i",
         manifest_url,
         "-map",
         "0:v:0",
-    ]
+    ])
 
     if selected_audio_index is not None:
         args.extend(["-map", f"0:a:{selected_audio_index}?"])
@@ -924,11 +1242,18 @@ class WorkerManager:
 
         headers = build_request_headers(prepared.page_url, prepared.request_headers)
         headers_block = build_headers_block(headers)
-        ffmpeg_args = build_ffmpeg_args(
+        manifest_url, selected_audio_index, audio_note = rewrite_hls_manifest_for_audio(
             manifest_url=prepared.manifest_url,
+            headers=headers,
+            selected_audio_label=prepared.selected_audio_label,
+            selected_audio_index=prepared.selected_audio_index,
+            work_dir=DEFAULT_JOBS_DIR / job.id / item.id,
+        )
+        ffmpeg_args = build_ffmpeg_args(
+            manifest_url=manifest_url,
             output_path=prepared.output_path,
             headers_block=headers_block,
-            selected_audio_index=prepared.selected_audio_index,
+            selected_audio_index=selected_audio_index,
         )
 
         item.status = "downloading"
@@ -936,6 +1261,8 @@ class WorkerManager:
         item.recent_lines.clear()
         item.log_path = build_log_path(prepared.output_path)
         item.log_path.parent.mkdir(parents=True, exist_ok=True)
+        if audio_note:
+            self.log_event(job, audio_note, item=item)
         self.log_event(job, f"Started ffmpeg for {item.display_label}", item=item)
         await self.broadcast_snapshot()
 
