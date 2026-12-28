@@ -1,148 +1,82 @@
 # Kinopub Downloader
 
-Download Kino.pub videos from the Comet extension and keep them running in the background through a local Python worker.
+Download films, episodes and whole seasons from zerkalo.xyz. A browser extension picks what to download, and a small worker on your Mac does the downloading, so you can close the page or the popup.
 
-Tested only in the Comet browser.
+## Set up once
 
-## What You Need
+1. Install ffmpeg: `brew install ffmpeg`
+2. In Comet or Chrome open `chrome://extensions` and turn on `Developer mode`.
+3. Click `Load unpacked` and choose the folder:
 
-- Python 3
-- `ffmpeg` installed and available in your terminal
-- Comet browser
-- A working Kino.pub session in Comet
+```text
+/Users/godbrigero/Documents/kinopub-downloader/extension
+```
 
-## 1. Install
+After updating the project, click the reload arrow on the extension's card there and refresh open site pages.
 
-Open Terminal and run:
+## Start the worker
+
+Double-click `start.command`, or paste this into Terminal:
 
 ```bash
-cd /Users/godbrigero/Downloads/kinopub-download
-python3 -m pip install -r requirements.txt
+/Users/godbrigero/Documents/kinopub-downloader/start.command
 ```
 
-## 2. Start The Worker
+The first start installs what it needs. Leave the window open while downloading. It keeps the Mac from falling asleep when idle, but closing the lid still pauses everything.
 
-Keep this running in a terminal window:
+## Download
 
-```bash
-cd /Users/godbrigero/Downloads/kinopub-download
-python3 download_video.py serve
-```
+**On the site:**
 
-If the worker is running correctly, the extension will show `Worker · online`.
+- `Download` next to the title takes this film or episode.
+- `Download season` takes every episode of the season you do not have yet.
+- The arrow on an episode takes that episode. Point at a film's poster to get the same arrow in lists.
 
-## 3. Load The Extension In Comet
+These buttons use the quality, audio and subtitles you last chose in the popup.
 
-1. Open Comet extensions.
-2. Turn on Developer Mode.
-3. Choose `Load unpacked`.
-4. Select this folder:
+**In the popup** you choose quality, one or more audio tracks and subtitles. For a series, tick episodes in any season, or click `Whole show`.
+
+If an episode lacks the chosen audio track, the closest one is used (same studio, then same kind of translation) and the queue says so.
+
+## Good to know
+
+- Interrupted downloads continue where they stopped, also after restarting the worker.
+- Stream links expire after about a day. The extension fetches fresh ones by itself while the browser is open and you are signed in.
+- The number on the toolbar icon is how many downloads are left. A notification appears when the batch is done.
+- Files you already have are skipped.
+- Only the extension can control the worker. Other websites are refused.
+
+## Where files go
 
 ```text
-/Users/godbrigero/Downloads/kinopub-download/extension
-```
-
-## 4. Download Something
-
-1. Open a Kino.pub movie or episode page in Comet.
-2. Open the `Kinopub Downloader` extension popup.
-3. Wait for the current page info to load.
-4. Choose the audio track you want.
-5. Click `Add To Queue`.
-
-Preparing usually takes about 5 seconds.
-
-Keep the popup open until the item appears in `Queue`. After that, you can close the popup and the download will continue in the worker.
-
-## 5. Check Progress
-
-Open the extension and go to the `Queue` tab.
-
-There you can:
-
-- see running downloads
-- see progress bars
-- stop a job
-- see completed files
-
-## 6. If A Download Needs To Be Resumed
-
-Sometimes a stream link expires. If that happens, the item will show `needs source tab`.
-
-To resume it:
-
-1. Open the same Kino.pub page again.
-2. Open the extension on that page.
-3. Click `Resume Download`.
-
-## 7. Where Files Are Saved
-
-Files are saved in:
-
-```text
-/Users/godbrigero/Downloads/kinopub-download/downloads
-```
-
-Movies are saved in their own folder.
-
-Example:
-
-```text
-downloads/Movie Title (2026)/Movie Title (2026).mkv
-```
-
-Shows are grouped by show and season.
-
-Example:
-
-```text
+downloads/Movie Title - Original Title (2026)/Movie Title - Original Title (2026).mkv
 downloads/Show Title/Season 01/Show Title - S01E02 - Episode Name.mkv
 ```
 
-## 8. Settings
+## Settings
 
-The `Settings` button is inside the extension popup.
+The button in the popup's top right corner opens settings: parallel downloads, notifications, buttons on the site and the worker address.
 
-Use it if you want to change:
+`config/worker.json` accepts more:
 
-- the worker URL
-- the command shown when the worker is offline
+| Key | Default | Meaning |
+| --- | --- | --- |
+| `port` | `8767` | Worker port. Change the address in the extension settings too |
+| `downloads_dir` | `downloads` in the project | Where videos are saved |
+| `max_parallel` | `2` | Downloads at the same time, until changed in settings |
+| `connections` | `3` | Connections per download |
 
-Most users should leave the defaults as they are.
+## If something is wrong
 
-## 9. Build A Production Extension Package
+- **The worker is not running:** start it as above. The popup connects by itself.
+- **No buttons on the site:** reload the extension, then the page.
+- **Sign in to continue downloading:** open the site and sign in. Downloads resume within a minute.
+- **A download failed:** the reason is shown in the queue. Click the round arrow to try again.
 
-If you want a packaged copy of the extension, run:
-
-```bash
-cd /Users/godbrigero/Downloads/kinopub-download
-python3 download_video.py build-extension
-```
-
-This creates:
-
-- an unpacked production copy in `dist/kinopub-downloader-extension`
-- a zip file in `dist/kinopub-downloader-extension.zip`
-
-You can also choose a different output folder:
+## For developers
 
 ```bash
-python3 download_video.py build-extension --output-dir /path/to/output
+.venv/bin/python -m unittest discover tests
+node --test tests/
+.venv/bin/python download_video.py build-extension   # packs the extension into dist/
 ```
-
-## Quick Troubleshooting
-
-If the popup says `Worker · offline`:
-
-- make sure `python3 download_video.py serve` is still running
-
-If the current page does not load correctly:
-
-- refresh the Kino.pub page once
-- reopen the popup
-
-If audio looks wrong:
-
-- reopen the movie page
-- choose a different audio option
-- add it to the queue again

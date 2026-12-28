@@ -1,0 +1,76 @@
+/* Buttons on the site's pages. The --kp-* variables are the site's own tokens. */
+.kpd-button {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  height: 40px;
+  padding: 0 16px 0 12px;
+  overflow: hidden;
+  border: 0;
+  border-radius: var(--kp-radius-sm, 10px);
+  background: var(--kp-accent, #2ac07f);
+  color: var(--kp-on-accent, #0d1a14);
+  font: 600 0.9375rem/1 var(--kp-font, system-ui, sans-serif);
+  cursor: pointer;
+  transition: background-color 0.15s ease, opacity 0.15s ease;
+}
+.kpd-button:hover { background: var(--kp-accent-hover, #34d08c); }
+.kpd-button:focus-visible { outline: 2px solid var(--kp-accent, #2ac07f); outline-offset: 2px; }
+.kpd-button:disabled { opacity: 0.6; cursor: progress; }
+.kpd-face { display: inline-flex; min-width: 20px; justify-content: center; }
+.kpd-face svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+.kpd-face b { font-size: 0.75rem; font-variant-numeric: tabular-nums; }
+
+.kpd-button[data-state="busy"] {
+  background: linear-gradient(90deg, var(--kp-accent-active, #23a86e) var(--kpd-progress), #3a4157 var(--kpd-progress));
+  color: #fff;
+}
+.kpd-button[data-state="completed"] { background: #1d4635; color: #7be3b3; }
+.kpd-button[data-state="failed"] { background: var(--kp-danger, #ef5b5b); color: #1a0b0b; }
+
+.kpd-button--season { margin-left: auto; }
+.kpd-button--season + .ms-auto { margin-left: 0 !important; }
+
+.kpd-button--corner {
+  position: absolute;
+  z-index: 3;
+  right: 6px;
+  bottom: 6px;
+  min-width: 36px;
+  height: 36px;
+  padding: 0 6px;
+}
+.kpd-button--poster { top: 36px; right: 8px; bottom: auto; }
+/* Idle poster buttons stay out of the way until you point at the poster. */
+@media (hover: hover) {
+  .kpd-button--poster[data-state="idle"] { opacity: 0; }
+  .kp-poster:hover .kpd-button--poster,
+  .kpd-button--poster:focus-visible { opacity: 1; }
+}
+
+.kpd-toast {
+  position: fixed;
+  z-index: 100000;
+  right: 24px;
+  bottom: 24px;
+  max-width: min(360px, calc(100vw - 48px));
+  padding: 14px 18px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  border-radius: 12px;
+  background: #242938;
+  color: #e3e7ec;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  font: 500 0.9375rem/1.4 var(--kp-font, system-ui, sans-serif);
+}
+.kpd-toast--error { border-color: var(--kp-danger, #ef5b5b); }

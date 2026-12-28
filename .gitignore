@@ -14,3 +14,6 @@ downloads/
 
 *.zip
 fixtures/
+
+# Saved pages contain personal account data and signed links
+website-examples/

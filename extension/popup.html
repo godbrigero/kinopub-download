@@ -2,68 +2,30 @@
 <html lang="en">
   <head>
     <meta charset="utf-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Kinopub Downloader</title>
     <link rel="stylesheet" href="popup.css">
   </head>
   <body>
-    <main class="shell">
-      <header class="topbar">
-        <div>
-          <div class="eyebrow">Kinopub Downloader</div>
-          <div id="workerStatus" class="status-row">Worker · checking</div>
-        </div>
-        <button id="openSettingsButton" class="icon-button" type="button" title="Settings">Settings</button>
-      </header>
-
-      <nav class="tabs" aria-label="Sections">
-        <button id="tabCurrent" class="tab is-active" type="button">Current Page</button>
-        <button id="tabQueue" class="tab" type="button">Queue</button>
+    <header class="topbar">
+      <nav class="tabs" role="tablist">
+        <button class="tab" role="tab" data-tab="download" type="button">Download</button>
+        <button class="tab" role="tab" data-tab="queue" type="button">Queue<span id="queueCount" class="count" hidden></span></button>
+        <button class="tab" role="tab" data-tab="library" type="button">Downloaded</button>
       </nav>
-
-      <section id="paneCurrent" class="pane is-active">
-        <div id="currentPageContent" class="stack"></div>
-      </section>
-
-      <section id="paneQueue" class="pane">
-        <div class="section-head">
-          <div>
-            <div class="section-title">Queue</div>
-            <div class="section-copy">Live worker state and finished downloads.</div>
-          </div>
-          <button id="refreshQueueButton" class="button ghost small" type="button">Refresh</button>
-        </div>
-        <div id="queueContent" class="stack"></div>
-      </section>
-
-      <section id="paneSettings" class="pane">
-        <div class="section-head">
-          <div>
-            <div class="section-title">Settings</div>
-            <div class="section-copy">Local worker connection and the command shown when the backend is offline.</div>
-          </div>
-        </div>
-
-        <div class="card settings-card">
-          <div class="field">
-            <label for="workerUrlInput">Worker HTTP base URL</label>
-            <input id="workerUrlInput" class="input" type="text" placeholder="http://127.0.0.1:8766">
-          </div>
-
-          <div class="field">
-            <label for="workerCommandInput">Worker start command</label>
-            <textarea id="workerCommandInput" class="textarea" placeholder="cd /path/to/project && python3 download_video.py serve"></textarea>
-          </div>
-
-          <div class="inline-actions">
-            <button id="saveSettingsButton" class="button primary" type="button">Save</button>
-            <button id="resetSettingsButton" class="button ghost" type="button">Reset Default</button>
-          </div>
-
-          <div id="settingsStatus" class="muted"></div>
-        </div>
-      </section>
-    </main>
+      <button id="settingsButton" class="icon-button" type="button" title="Settings" aria-label="Settings">
+        <svg viewBox="0 0 24 24"><path d="M4 7h9m5 0h2M4 17h2m5 0h9"/><circle cx="15.5" cy="7" r="2.3"/><circle cx="8.5" cy="17" r="2.3"/></svg>
+      </button>
+    </header>
+    <div id="offline" class="banner" hidden>
+      <strong>The download worker is not running</strong>
+      <p>Double-click <b>start.command</b> in the project folder, or run this in Terminal. This window connects by itself.</p>
+      <div class="command"><code id="startCommand"></code><button id="copyCommand" class="button small" type="button">Copy</button></div>
+    </div>
+    <div id="message" class="banner banner--error" role="alert" hidden></div>
+    <main id="pane" class="pane"></main>
+    <footer id="footer" class="footer" hidden></footer>
+    <script src="lib/site.js"></script>
+    <script src="lib/worker.js"></script>
     <script src="popup.js"></script>
   </body>
-  </html>
+</html>
