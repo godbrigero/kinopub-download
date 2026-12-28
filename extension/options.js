@@ -1,38 +1,43 @@
-const DEFAULT_WORKER_HTTP_URL = "http://127.0.0.1:8766";
-const DEFAULT_WORKER_COMMAND =
-  "cd /Users/godbrigero/Downloads/kinopub-download && python3 download_video.py serve";
+const field = (id) => document.getElementById(id);
+const status = (text) => (field("status").textContent = text);
 
-const workerUrlInput = document.getElementById("workerUrl");
-const workerCommandInput = document.getElementById("workerCommand");
-const statusNode = document.getElementById("status");
+async function showWorker() {
+  try {
+    const worker = await KPWorker.health();
+    field("parallel").value = worker.max_parallel;
+    field("parallel").disabled = false;
+    status(`Worker is running. Videos are saved in ${worker.downloads_dir}`);
+  } catch (error) {
+    field("parallel").disabled = true;
+    status(error.message);
+  }
+}
 
-async function loadOptions() {
-  const stored = await chrome.storage.sync.get({
-    workerHttpUrl: DEFAULT_WORKER_HTTP_URL,
-    workerCommand: DEFAULT_WORKER_COMMAND,
+async function start() {
+  const settings = await KPWorker.settings();
+  for (const id of ["notifications", "pageButtons"]) {
+    field(id).checked = settings[id];
+    field(id).addEventListener("change", () => chrome.storage.sync.set({ [id]: field(id).checked }));
+  }
+  field("workerHttpUrl").value = settings.workerHttpUrl;
+  field("workerHttpUrl").addEventListener("change", async () => {
+    const value = field("workerHttpUrl").value.trim() || KPWorker.DEFAULTS.workerHttpUrl;
+    if (!/^http:\/\/(127\.0\.0\.1|localhost)(:\d+)?\/?$/.test(value)) {
+      status("The address must look like http://127.0.0.1:8767");
+      return;
+    }
+    field("workerHttpUrl").value = value;
+    await chrome.storage.sync.set({ workerHttpUrl: value });
+    await showWorker();
   });
-  workerUrlInput.value = stored.workerHttpUrl || DEFAULT_WORKER_HTTP_URL;
-  workerCommandInput.value = stored.workerCommand || DEFAULT_WORKER_COMMAND;
-}
-
-async function saveOptions() {
-  const workerHttpUrl = workerUrlInput.value.trim() || DEFAULT_WORKER_HTTP_URL;
-  const workerCommand = workerCommandInput.value.trim() || DEFAULT_WORKER_COMMAND;
-  await chrome.storage.sync.set({ workerHttpUrl, workerCommand });
-  statusNode.textContent = "Saved.";
-}
-
-async function resetOptions() {
-  workerUrlInput.value = DEFAULT_WORKER_HTTP_URL;
-  workerCommandInput.value = DEFAULT_WORKER_COMMAND;
-  await chrome.storage.sync.set({
-    workerHttpUrl: DEFAULT_WORKER_HTTP_URL,
-    workerCommand: DEFAULT_WORKER_COMMAND,
+  field("parallel").addEventListener("change", async () => {
+    try {
+      await KPWorker.setParallel(Number(field("parallel").value));
+    } catch (error) {
+      status(error.message);
+    }
   });
-  statusNode.textContent = "Reset to defaults.";
+  await showWorker();
 }
 
-document.getElementById("saveButton").addEventListener("click", saveOptions);
-document.getElementById("resetButton").addEventListener("click", resetOptions);
-
-loadOptions();
+start();

@@ -1,1466 +1,1075 @@
 #!/usr/bin/env python3
+"""Local download worker for the Kinopub Downloader extension."""
 
 from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import os
 import re
+import shlex
 import shutil
+import socket
+import subprocess
 import sys
+import threading
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
 from collections import deque
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, HTTPException, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+import hls
 
+VERSION = "0.2.0"
 PROJECT_ROOT = Path(__file__).resolve().parent
-CONFIG_DIR = PROJECT_ROOT / "config"
 EXTENSION_DIR = PROJECT_ROOT / "extension"
 DEFAULT_OUTPUT_DIR = PROJECT_ROOT / "downloads"
 DEFAULT_RUNTIME_DIR = PROJECT_ROOT / ".runtime" / "worker"
-DEFAULT_JOBS_DIR = DEFAULT_RUNTIME_DIR / "jobs"
-DEFAULT_CONFIG_PATH = CONFIG_DIR / "worker.json"
+DEFAULT_CONFIG_PATH = PROJECT_ROOT / "config" / "worker.json"
 DEFAULT_DIST_DIR = PROJECT_ROOT / "dist"
 
-DEFAULT_HOST = "127.0.0.1"
-DEFAULT_PORT = 8766
-DEFAULT_TIMEOUT_MS = 180_000
-DEFAULT_DOWNLOAD_ATTEMPTS = 2
-
-SAFE_REQUEST_HEADER_NAMES = {
-    "accept",
-    "accept-language",
-    "cookie",
-    "origin",
-    "referer",
-    "user-agent",
-}
-STALE_MANIFEST_FAILURE_MARKERS = (
-    "HTTP error 403 Forbidden",
-    "Server returned 403 Forbidden",
-    "Stream map '' matches no streams.",
-    "Failed to set value '0:v:0' for option 'map'",
-    "Invalid data found when processing input",
+USER_AGENT = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/143.0.0.0 Safari/537.36"
 )
-FFMPEG_DURATION_PATTERN = re.compile(r"Duration:\s*(\d+:\d+:\d+(?:\.\d+)?)")
-FFMPEG_TIME_PATTERN = re.compile(r"\btime=(\d+:\d+:\d+(?:\.\d+)?)")
-FFMPEG_SPEED_PATTERN = re.compile(r"\bspeed=\s*([0-9.]+x)")
-ITEM_PAGE_PATTERN = re.compile(r"/item/(?:view|play)/(\d+)", re.IGNORECASE)
-ITEM_EPISODE_PATTERN = re.compile(r"/item/(?:view|play)/\d+/s(\d+)e(\d+)", re.IGNORECASE)
+EXTENSION_ORIGIN_PATTERN = r"chrome-extension://[a-p]{32}"
+LOCAL_HOSTS = {"127.0.0.1", "localhost"}
+EXPIRED_LINK_STATUSES = {401, 403, 404, 410}
+FETCH_ATTEMPTS = 5
+MAX_LINK_REFRESHES = 4
+BROADCAST_INTERVAL = 0.5
+SPEED_WINDOW_SECONDS = 15.0
+DISK_RESERVE_BYTES = 1_000_000_000
+SIZE_SAMPLES = 5
+
+ACTIVE = {"downloading", "finishing"}
+PENDING = {"queued", "needs_link"} | ACTIVE
+FINISHED = {"completed", "failed", "canceled"}
 
 
 class WorkerConfig(BaseModel):
-    host: str = DEFAULT_HOST
-    port: int = DEFAULT_PORT
+    host: str = "127.0.0.1"
+    port: int = 8767
+    max_parallel: int = Field(default=2, ge=1, le=5)
+    connections: int = Field(default=3, ge=1, le=8)
+    downloads_dir: str | None = None
 
 
-class PreparedItemRequest(BaseModel):
+class ItemRequest(BaseModel):
     page: str
-    item_id: int | None = None
+    media_id: int
+    manifest_url: str
     title: str
-    subtitle: str | None = None
-    full_title: str | None = None
-    queue_label: str | None = None
-    year: str | int | None = None
-    duration: str | None = None
-    poster: str | None = None
+    item_id: int | None = None
     kind: str = "movie"
-    show_title: str | None = None
-    season_number: int | None = None
-    episode_number: int | None = None
+    original_title: str | None = None
+    year: str | int | None = None
+    season: int | None = None
+    episode: int | None = None
     episode_title: str | None = None
-    audio_tracks: list[str] = Field(default_factory=list)
-    audio_label: str | None = None
-    selected_audio_index: int | None = None
+    duration: float | None = None
+    poster: str | None = None
+    thumb: str | None = None
+    quality: int | None = None
+    audio: list[str] = Field(default_factory=list)
+    subtitles: list[str] = Field(default_factory=list)
+
+
+class QueueRequest(BaseModel):
+    items: list[ItemRequest] = Field(min_length=1, max_length=1000)
+
+
+class ProbeRequest(BaseModel):
     manifest_url: str
-    request_headers: dict[str, str] = Field(default_factory=dict)
-    output: str | None = None
+    measure: bool = False
 
 
-class CreateJobRequest(BaseModel):
-    items: list[PreparedItemRequest] = Field(default_factory=list, min_length=1)
-    timeout: int = DEFAULT_TIMEOUT_MS
+class LinkRequest(BaseModel):
+    manifest_url: str
+
+
+class SettingsRequest(BaseModel):
+    max_parallel: int = Field(ge=1, le=5)
+
+
+class PathRequest(BaseModel):
+    path: str
+    action: str = "reveal"
+
+
+class Canceled(Exception):
+    pass
+
+
+class LinkExpired(Exception):
+    pass
+
+
+class DownloadError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- names
+
+
+def clean_text(value: str | int | None) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def safe_name(value: str, limit: int = 180) -> str:
+    """File name that is valid everywhere and fits the 255-byte limit."""
+    cleaned = clean_text(re.sub(r'[<>:"/\\|?*\x00-\x1F]', " ", value)).strip(". ")[:limit]
+    while len(cleaned.encode("utf-8")) > 230:
+        cleaned = cleaned[:-1]
+    return cleaned.strip() or "video"
+
+
+def episode_code(request: ItemRequest) -> str:
+    return f"S{request.season or 0:02d}E{request.episode or 0:02d}"
+
+
+def display_label(request: ItemRequest) -> str:
+    title = clean_text(request.title)
+    if request.kind == "episode":
+        parts = [title, episode_code(request), clean_text(request.episode_title)]
+    else:
+        parts = [title, clean_text(request.original_title), clean_text(request.year)]
+    return " · ".join(part for part in dict.fromkeys(parts) if part)
+
+
+def output_path_for(request: ItemRequest, downloads_dir: Path) -> Path:
+    title = clean_text(request.title)
+    if request.kind == "episode":
+        show = safe_name(title)
+        name = f"{show} - {episode_code(request)}"
+        if clean_text(request.episode_title):
+            name += f" - {clean_text(request.episode_title)}"
+        return downloads_dir / show / f"Season {request.season or 0:02d}" / f"{safe_name(name)}.mkv"
+
+    original = clean_text(request.original_title)
+    name = f"{title} - {original}" if original and original.lower() != title.lower() else title
+    if clean_text(request.year):
+        name += f" ({clean_text(request.year)})"
+    return downloads_dir / safe_name(name) / f"{safe_name(name)}.mkv"
+
+
+# --------------------------------------------------------------------------- network
+
+
+def fetch(url: str, *, cancel: threading.Event | None = None, attempts: int = FETCH_ATTEMPTS) -> tuple[str, bytes]:
+    """GET a URL, following redirects and retrying hiccups. Returns (final URL, body)."""
+    if not url.lower().startswith(("https://", "http://")):
+        raise DownloadError("Expected a web address.")
+    request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    problem: Exception | None = None
+    for attempt in range(attempts):
+        if cancel is not None and cancel.is_set():
+            raise Canceled()
+        try:
+            with urllib.request.urlopen(request, timeout=30) as response:
+                return response.geturl(), response.read()
+        except urllib.error.HTTPError as error:
+            if error.code in EXPIRED_LINK_STATUSES:
+                raise LinkExpired(f"The site answered {error.code}.") from error
+            problem = error
+        except Exception as error:  # timeouts, resets, short reads: all worth another try
+            problem = error
+        if attempt + 1 < attempts:
+            delay = min(2**attempt, 15)
+            if cancel is None:
+                time.sleep(delay)
+            elif cancel.wait(delay):
+                raise Canceled()
+    raise DownloadError(f"Network problem: {problem}") from problem
+
+
+def fetch_text(url: str, **options: Any) -> tuple[str, str]:
+    final_url, body = fetch(url, **options)
+    return final_url, body.decode("utf-8", errors="replace")
+
+
+def measure_bitrate(playlist: hls.MediaPlaylist) -> float | None:
+    """Real bits per second, from the sizes of a few pieces spread over the video.
+
+    The bitrate advertised by the site can be several times too high.
+    """
+    count = len(playlist.segments)
+    picks = [playlist.segments[(2 * index + 1) * count // (2 * SIZE_SAMPLES)] for index in range(SIZE_SAMPLES)]
+
+    def size(segment: hls.Segment) -> int:
+        request = urllib.request.Request(segment.uri, method="HEAD", headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(request, timeout=10) as response:
+            return int(response.headers["Content-Length"])
+
+    try:
+        with ThreadPoolExecutor(SIZE_SAMPLES) as pool:
+            total = sum(pool.map(size, picks))
+        return total * 8 / sum(segment.duration for segment in picks)
+    except (OSError, TypeError, ValueError, ZeroDivisionError):
+        return None  # an estimate is nice to have, never a reason to stop
+
+
+def probe_manifest(manifest_url: str, measure: bool = False) -> dict[str, Any]:
+    """Describe what a stream offers. Measuring bitrates takes a few seconds more."""
+    base_url, text = fetch_text(manifest_url, attempts=2)
+    master = hls.parse_master(text, base_url)
+    variants = master.qualities()
+    audio = []
+    for track in master.audio_for(variants[0]):
+        entry = {"label": track.label, "language": track.language, "default": track.default}
+        if all(entry["label"] != known["label"] for known in audio):
+            audio.append(entry)
+
+    def bitrate(variant: hls.Variant) -> float | None:
+        try:
+            final_url, media = fetch_text(variant.uri, attempts=1)
+            return measure_bitrate(hls.parse_media(media, final_url))
+        except (LinkExpired, DownloadError, hls.PlaylistError):
+            return None
+
+    bitrates: list[float | None] = [None] * len(variants)
+    if measure:
+        with ThreadPoolExecutor(len(variants)) as pool:
+            bitrates = list(pool.map(bitrate, variants))
+    languages: dict[str, int] = {}
+    for track in master.subtitles:
+        languages[track.language] = languages.get(track.language, 0) + 1
+    return {
+        "qualities": [
+            {
+                "quality": variant.quality,
+                "width": variant.width,
+                "height": variant.height,
+                "bitrate": rate,
+            }
+            for variant, rate in zip(variants, bitrates)
+        ],
+        "audio": audio,
+        "subtitles": [{"language": language, "count": count} for language, count in languages.items()],
+    }
+
+
+# --------------------------------------------------------------------------- queue item
 
 
 @dataclass
-class PreparedDownload:
-    manifest_url: str
-    request_headers: dict[str, str]
-    page_url: str
-    output_path: Path
-    selected_audio_index: int | None
-    selected_audio_label: str | None
-    metadata: dict[str, Any]
+class Item:
+    id: str
+    request: ItemRequest
+    output: Path
+    status: str = "queued"
+    error: str | None = None
+    notes: list[str] = field(default_factory=list)
+    picked: dict[str, Any] = field(default_factory=dict)
+    percent: float = 0.0
+    bytes_done: int = 0
+    size: int | None = None
+    refreshes: int = 0
+    added_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    cancel: threading.Event = field(default_factory=threading.Event)
+    samples: deque[tuple[float, int, float]] = field(default_factory=lambda: deque(maxlen=400))
 
+    def begin(self) -> None:
+        self.cancel = threading.Event()
+        self.samples.clear()
+        self.error = None
+        self.notes = []
+        self.percent = 0.0
+        self.bytes_done = 0
+        self.finished_at = None
 
-@dataclass
-class ProgressState:
-    current_seconds: float | None = None
-    duration_seconds: float | None = None
-    speed: str | None = None
-    last_emit_at: float = 0.0
+    def rates(self) -> tuple[float | None, float | None]:
+        """Bytes per second and seconds left, over the recent past."""
+        if self.status != "downloading" or len(self.samples) < 2:
+            return None, None
+        now = time.time()
+        first = next((entry for entry in self.samples if entry[0] >= now - SPEED_WINDOW_SECONDS), self.samples[-1])
+        elapsed = now - first[0]
+        if elapsed < 1:
+            return None, None
+        speed = (self.bytes_done - first[1]) / elapsed
+        progress = (self.percent - first[2]) / elapsed
+        return speed, (1 - self.percent) / progress if progress > 0 else None
 
-    def apply_line(self, line: str) -> bool:
-        changed = False
-
-        duration_match = FFMPEG_DURATION_PATTERN.search(line)
-        if duration_match:
-            duration = parse_timestamp_to_seconds(duration_match.group(1))
-            if duration is not None and duration != self.duration_seconds:
-                self.duration_seconds = duration
-                changed = True
-
-        time_match = FFMPEG_TIME_PATTERN.search(line)
-        if time_match:
-            current = parse_timestamp_to_seconds(time_match.group(1))
-            if current is not None and current != self.current_seconds:
-                self.current_seconds = current
-                changed = True
-
-        speed_match = FFMPEG_SPEED_PATTERN.search(line)
-        if speed_match:
-            speed = speed_match.group(1)
-            if speed != self.speed:
-                self.speed = speed
-                changed = True
-
-        return changed
-
-    def mark_complete(self) -> None:
-        if self.duration_seconds is not None:
-            self.current_seconds = self.duration_seconds
-
-    def percent(self) -> float | None:
-        if self.duration_seconds and self.duration_seconds > 0 and self.current_seconds is not None:
-            return max(0.0, min(1.0, self.current_seconds / self.duration_seconds))
-        return None
-
-    def to_payload(self, label: str) -> dict[str, Any]:
-        percent = self.percent()
+    def to_payload(self) -> dict[str, Any]:
+        speed, eta = self.rates()
+        request = self.request
         return {
-            "label": label,
-            "current_seconds": self.current_seconds,
-            "duration_seconds": self.duration_seconds,
-            "current_label": format_duration(self.current_seconds),
-            "duration_label": format_duration(self.duration_seconds),
-            "speed": self.speed,
-            "percent": percent,
-            "percent_label": f"{round(percent * 100)}%" if percent is not None else None,
-            "determinate": percent is not None,
+            "id": self.id,
+            "media_id": request.media_id,
+            "item_id": request.item_id,
+            "page": request.page,
+            "kind": request.kind,
+            "label": display_label(request),
+            "title": request.title,
+            "code": episode_code(request) if request.kind == "episode" else None,
+            "season": request.season,
+            "episode": request.episode,
+            "episode_title": request.episode_title,
+            "poster": request.poster,
+            "thumb": request.thumb,
+            "status": self.status,
+            "error": self.error,
+            "notes": self.notes,
+            "picked": self.picked,
+            "percent": round(self.percent, 4),
+            "bytes": self.bytes_done,
+            "speed": speed,
+            "eta": eta,
+            "size": self.size,
+            "output": str(self.output),
+            "added_at": self.added_at,
+            "finished_at": self.finished_at,
         }
 
+    def to_disk(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "request": self.request.model_dump(),
+            "output": str(self.output),
+            "status": self.status,
+            "error": self.error,
+            "notes": self.notes,
+            "picked": self.picked,
+            "percent": self.percent,
+            "size": self.size,
+            "refreshes": self.refreshes,
+            "added_at": self.added_at,
+            "finished_at": self.finished_at,
+        }
 
-@dataclass
-class JobItemState:
-    id: str
-    request: PreparedItemRequest
-    prepared: PreparedDownload
-    output_path: Path
-    status: str = "queued"
-    error: str | None = None
-    log_path: Path | None = None
-    progress: ProgressState = field(default_factory=ProgressState)
-    recent_lines: deque[str] = field(default_factory=lambda: deque(maxlen=18))
-    process: asyncio.subprocess.Process | None = None
-    task: asyncio.Task[Any] | None = None
-    attempt: int = 0
-
-    @property
-    def display_label(self) -> str:
-        return choose_display_label(self.request)
-
-
-@dataclass
-class JobState:
-    id: str
-    created_at: float
-    timeout: int
-    items: list[JobItemState]
-    status: str = "queued"
-    finished_at: float | None = None
-    error: str | None = None
-    stop_requested: bool = False
-    session_lines: deque[str] = field(default_factory=lambda: deque(maxlen=120))
+    @classmethod
+    def from_disk(cls, payload: dict[str, Any]) -> Item:
+        data = dict(payload)
+        data["request"] = ItemRequest(**data["request"])
+        data["output"] = Path(data["output"])
+        if data["status"] in ACTIVE:
+            data["status"] = "queued"
+        return cls(**data)
 
 
-class JobStoppedError(Exception):
-    pass
+# --------------------------------------------------------------------------- pipeline
+
+
+class Pipeline:
+    """Downloads one item: segments to disk, then one clean MKV."""
+
+    def __init__(self, item: Item, work_dir: Path, connections: int, on_change: Any) -> None:
+        self.item = item
+        self.cancel = item.cancel
+        self.work_dir = work_dir
+        self.connections = connections
+        self.on_change = on_change
+        self.lock = threading.Lock()
+
+    def run(self) -> None:
+        item, request = self.item, self.item.request
+        base_url, text = fetch_text(request.manifest_url, cancel=self.cancel)
+        master = hls.parse_master(text, base_url)
+        variant = hls.select_variant(master, request.quality)
+        audio, notes = hls.select_audio(master, variant, request.audio)
+        subtitles = hls.select_subtitles(master, request.subtitles)
+        if request.quality and variant.quality != request.quality:
+            notes.append(f"{request.quality}p is not available here, used {variant.quality}p.")
+        missing = [
+            language for language in request.subtitles if all(track.language != language for track in subtitles)
+        ]
+        if missing:
+            notes.append(f"No subtitles in: {', '.join(missing)}.")
+        item.notes = notes
+        item.picked = {
+            "quality": variant.quality,
+            "audio": [track.label for track in audio],
+            "subtitles": list(dict.fromkeys(track.language for track in subtitles)),
+        }
+
+        sources = [("video", variant.uri, variant.bandwidth or 4_000_000)]
+        sources += [(f"audio{index}", track.uri, hls.DEFAULT_AUDIO_BANDWIDTH) for index, track in enumerate(audio)]
+        playlists = {name: self.load_playlist(uri) for name, uri, _ in sources}
+        expected = playlists["video"].duration
+        video_bitrate = measure_bitrate(playlists["video"]) or 0
+        self.check_disk_space(expected * (video_bitrate + hls.DEFAULT_AUDIO_BANDWIDTH * len(audio)) / 8)
+        self.prepare_work_dir(variant, playlists)
+        self.download_segments([(name, playlists[name], rate) for name, _, rate in sources])
+
+        item.status = "finishing"
+        self.on_change()
+        subtitle_files = self.build_subtitles(subtitles)
+        self.mux(audio, subtitle_files, expected)
+
+    def load_playlist(self, uri: str) -> hls.MediaPlaylist:
+        final_url, text = fetch_text(uri, cancel=self.cancel)
+        return hls.parse_media(text, final_url)
+
+    def check_disk_space(self, estimate: float) -> None:
+        # Segments and the finished file exist side by side for a moment.
+        already = sum(path.stat().st_size for path in self.work_dir.rglob("*") if path.is_file())
+        self.item.output.parent.mkdir(parents=True, exist_ok=True)
+        free = shutil.disk_usage(self.item.output.parent).free
+        needed = estimate * 2 - already
+        if needed + DISK_RESERVE_BYTES > free:
+            raise DownloadError(
+                f"Not enough disk space: about {format_bytes(needed)} needed, {format_bytes(free)} free."
+            )
+
+    def prepare_work_dir(self, variant: hls.Variant, playlists: dict[str, hls.MediaPlaylist]) -> None:
+        """Keep segments from an earlier run only if they belong to the same streams."""
+        plan = {
+            "quality": variant.quality,
+            "tracks": self.item.picked["audio"],
+            "streams": {name: [len(entry.segments), round(entry.duration, 2)] for name, entry in playlists.items()},
+        }
+        plan_path = self.work_dir / "plan.json"
+        if read_json(plan_path) != plan:
+            shutil.rmtree(self.work_dir, ignore_errors=True)
+            self.work_dir.mkdir(parents=True, exist_ok=True)
+            write_json(plan_path, plan)
+        for name, playlist in playlists.items():
+            (self.work_dir / name).mkdir(exist_ok=True)
+            (self.work_dir / name / "index.m3u8").write_text(playlist.local_text, encoding="utf-8")
+
+    def download_segments(self, streams: list[tuple[str, hls.MediaPlaylist, int]]) -> None:
+        item = self.item
+        total = sum(playlist.duration * rate for _, playlist, rate in streams) or 1.0
+        done = 0.0
+        tasks: list[tuple[str, Path, float]] = []
+        for name, playlist, rate in streams:
+            entries = ([playlist.init] if playlist.init else []) + playlist.segments
+            for segment in entries:
+                target = self.work_dir / name / segment.file_name
+                weight = segment.duration * rate
+                if target.exists():
+                    done += weight
+                    item.bytes_done += target.stat().st_size
+                else:
+                    tasks.append((segment.uri, target, weight))
+        # Interleave audio with video so the work left always matches the progress shown.
+        item.percent = done / total
+        item.samples.append((time.time(), item.bytes_done, item.percent))
+        self.on_change()
+
+        def download(task: tuple[str, Path, float]) -> None:
+            nonlocal done
+            uri, target, weight = task
+            _, body = fetch(uri, cancel=self.cancel)
+            if not body:
+                raise DownloadError("The site returned an empty piece of the video.")
+            if shutil.disk_usage(self.work_dir).free < DISK_RESERVE_BYTES / 2:
+                raise DownloadError("The disk is almost full.")
+            partial = target.with_name(target.name + ".tmp")
+            partial.write_bytes(body)
+            os.replace(partial, target)
+            with self.lock:
+                done += weight
+                item.bytes_done += len(body)
+                item.percent = min(done / total, 1.0)
+                item.samples.append((time.time(), item.bytes_done, item.percent))
+            self.on_change()
+
+        with ThreadPoolExecutor(self.connections, thread_name_prefix="segment") as pool:
+            futures = [pool.submit(download, task) for task in tasks]
+            finished, waiting = wait(futures, return_when=FIRST_EXCEPTION)
+            for future in waiting:
+                future.cancel()
+        if self.cancel.is_set():
+            raise Canceled()
+        for future in finished:
+            future.result()
+
+    def build_subtitles(self, tracks: list[hls.Track]) -> list[tuple[hls.Track, Path]]:
+        """Fetch subtitles as SRT. A broken subtitle never costs you the video."""
+        ready: list[tuple[hls.Track, Path]] = []
+        for index, track in enumerate(tracks):
+            folder = self.work_dir / f"subtitles{index}"
+            target = folder / "subtitles.srt"
+            try:
+                playlist = self.load_playlist(track.uri)
+                folder.mkdir(exist_ok=True)
+                for segment in playlist.segments:
+                    (folder / segment.file_name).write_bytes(fetch(segment.uri, cancel=self.cancel)[1])
+                (folder / "index.m3u8").write_text(playlist.local_text, encoding="utf-8")
+                self.ffmpeg(["-i", str(folder / "index.m3u8"), "-c:s", "srt", str(target)], f"subtitles{index}.log")
+                if target.stat().st_size:
+                    ready.append((track, target))
+            except Canceled:
+                raise
+            except Exception as error:
+                self.item.notes.append(f"Subtitles “{track.label}” were skipped: {error}")
+        return ready
+
+    def mux(self, audio: list[hls.Track], subtitles: list[tuple[hls.Track, Path]], expected: float) -> None:
+        output = self.item.output
+        partial = output.with_name(f".{self.item.id}.part.mkv")
+        # Every playlist is its own input and -copyts keeps the source clock, so
+        # picture, sound and subtitles stay exactly as aligned as on the site.
+        inputs = ["-copyts", "-i", str(self.work_dir / "video" / "index.m3u8")]
+        maps = ["-map", "0:v:0"] + ([] if audio else ["-map", "0:a?"])
+        metadata = ["-metadata", f"title={display_label(self.item.request)}"]
+        for index, track in enumerate(audio):
+            inputs += ["-i", str(self.work_dir / f"audio{index}" / "index.m3u8")]
+            maps += ["-map", f"{index + 1}:a:0"]
+            metadata += [f"-metadata:s:a:{index}", f"title={track.label}"]
+            metadata += [f"-metadata:s:a:{index}", f"language={track.language or 'und'}"]
+            metadata += [f"-disposition:a:{index}", "default" if index == 0 else "0"]
+        for index, (track, path) in enumerate(subtitles):
+            inputs += ["-i", str(path)]
+            maps += ["-map", f"{1 + len(audio) + index}:s:0"]
+            metadata += [f"-metadata:s:s:{index}", f"title={track.language.upper()}{' Forced' if track.forced else ''}"]
+            metadata += [f"-metadata:s:s:{index}", f"language={track.language or 'und'}"]
+            metadata += [f"-disposition:s:{index}", "forced" if track.forced else "0"]
+        try:
+            self.ffmpeg([*inputs, *maps, "-c", "copy", "-dn", *metadata, str(partial)], "mux.log")
+            actual = media_duration(partial)
+            if expected and actual < expected - max(5.0, expected * 0.01):
+                raise DownloadError(
+                    f"The finished file is too short ({format_clock(actual)} of {format_clock(expected)})."
+                )
+            output.parent.mkdir(parents=True, exist_ok=True)
+            os.replace(partial, output)
+        finally:
+            partial.unlink(missing_ok=True)
+        self.item.size = output.stat().st_size
+
+    def ffmpeg(self, arguments: list[str], log_name: str) -> None:
+        log_path = self.work_dir / log_name
+        command = ["ffmpeg", "-hide_banner", "-nostdin", "-nostats", "-loglevel", "warning", "-y"]
+        # Local playlists may still name a remote decryption key.
+        whitelist = ["-protocol_whitelist", "file,http,https,tcp,tls,crypto,data"]
+        for argument, following in zip(arguments, [*arguments[1:], ""]):
+            if argument == "-i" and following.endswith(".m3u8"):
+                command += whitelist
+            command.append(argument)
+        with log_path.open("wb") as log:
+            process = subprocess.Popen(command, stdout=log, stderr=log, stdin=subprocess.DEVNULL)
+            while process.poll() is None:
+                if self.cancel.wait(0.2):
+                    process.kill()
+                    process.wait()
+                    raise Canceled()
+        if process.returncode:
+            lines = log_path.read_text("utf-8", errors="replace").strip().splitlines()
+            raise DownloadError(f"ffmpeg failed: {lines[-1] if lines else process.returncode}")
+
+
+def media_duration(path: Path) -> float:
+    """Length of the picture. The file as a whole can look longer because of subtitles."""
+    result = subprocess.run(
+        ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "stream_tags=DURATION",
+         "-of", "csv=p=0", str(path)],
+        capture_output=True,
+        text=True,
+    )
+    try:
+        hours, minutes, seconds = result.stdout.strip().split(":")
+        return int(hours) * 3600 + int(minutes) * 60 + float(seconds)
+    except ValueError as error:
+        raise DownloadError("The finished file could not be read back.") from error
+
+
+def format_clock(seconds: float) -> str:
+    minutes, rest = divmod(int(seconds), 60)
+    return f"{minutes // 60}:{minutes % 60:02d}:{rest:02d}"
+
+
+def format_bytes(size: float) -> str:
+    value = max(float(size), 0.0)
+    for unit in ("B", "KB", "MB"):
+        if value < 1000:
+            return f"{value:.0f} {unit}"
+        value /= 1000
+    return f"{value:.1f} GB"
+
+
+def read_json(path: Path) -> Any:
+    try:
+        return json.loads(path.read_text("utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def write_json(path: Path, payload: Any) -> None:
+    """Atomic and private: the queue file holds signed stream links."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    partial = path.with_name(path.name + ".tmp")
+    descriptor = os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+        json.dump(payload, handle, ensure_ascii=False)
+    os.replace(partial, path)
+
+
+# --------------------------------------------------------------------------- manager
+
+
+class Manager:
+    def __init__(self, config: WorkerConfig, runtime_dir: Path = DEFAULT_RUNTIME_DIR) -> None:
+        self.config = config
+        self.downloads_dir = Path(config.downloads_dir or DEFAULT_OUTPUT_DIR).expanduser().resolve()
+        self.parts_dir = runtime_dir / "parts"
+        self.queue_path = runtime_dir / "queue.json"
+        self.history_path = runtime_dir / "history.json"
+        self.settings_path = runtime_dir / "settings.json"
+        self.lock = threading.RLock()
+        self.items: dict[str, Item] = {}
+        self.threads: dict[str, threading.Thread] = {}
+        self.history: dict[str, str] = {}
+        self.max_parallel = config.max_parallel
+        self.dirty = threading.Event()
+        self.closing = False
+        self.started = False
+        self._library: tuple[float, list[dict[str, Any]]] = (0.0, [])
+
+    def start(self) -> None:
+        self.downloads_dir.mkdir(parents=True, exist_ok=True)
+        self.parts_dir.mkdir(parents=True, exist_ok=True)
+        settings = read_json(self.settings_path) or {}
+        self.max_parallel = settings.get("max_parallel", self.max_parallel)
+        self.history = read_json(self.history_path) or {}
+        for payload in read_json(self.queue_path) or []:
+            try:
+                item = Item.from_disk(payload)
+            except (KeyError, TypeError, ValueError) as error:
+                print(f"Skipped an unreadable queue entry: {error}", file=sys.stderr)
+                continue
+            self.items[item.id] = item
+        self.started = True
+        self.pump()
+
+    def stop(self) -> None:
+        """Stop work but leave the queue as is, so the next start picks it up."""
+        with self.lock:
+            self.closing = True
+            for item in self.items.values():
+                item.cancel.set()
+            threads = list(self.threads.values())
+        for thread in threads:
+            thread.join(timeout=8)
+        with self.lock:
+            self.save()
+
+    # State ---------------------------------------------------------------
+
+    def save(self) -> None:
+        write_json(self.queue_path, [item.to_disk() for item in self.items.values()])
+
+    def changed(self, *, save: bool = False) -> None:
+        if save:
+            with self.lock:
+                self.save()
+        self.dirty.set()
+
+    def get(self, item_id: str) -> Item:
+        item = self.items.get(item_id)
+        if item is None:
+            raise HTTPException(404, "This download is no longer in the queue.")
+        return item
+
+    def library(self, *, fresh: bool = False) -> list[dict[str, Any]]:
+        checked_at, files = self._library
+        if not fresh and time.time() - checked_at < 5:
+            return files
+        media_ids = {path: int(media_id) for media_id, path in self.history.items()}
+        found = []
+        for path in self.downloads_dir.rglob("*.mkv"):
+            if path.name.startswith("."):
+                continue
+            with contextlib.suppress(OSError):
+                stat = path.stat()
+                found.append(
+                    {
+                        "name": path.stem,
+                        "path": str(path),
+                        "folder": str(path.parent.relative_to(self.downloads_dir)),
+                        "size": stat.st_size,
+                        "modified_at": stat.st_mtime,
+                        "media_id": media_ids.get(str(path)),
+                    }
+                )
+        found.sort(key=lambda entry: entry["modified_at"], reverse=True)
+        self._library = (time.time(), found)
+        return found
+
+    def health(self) -> dict[str, Any]:
+        return {
+            "ok": True,
+            "version": VERSION,
+            "ffmpeg": bool(shutil.which("ffmpeg") and shutil.which("ffprobe")),
+            "downloads_dir": str(self.downloads_dir),
+            "free_bytes": shutil.disk_usage(self.downloads_dir).free,
+            "max_parallel": self.max_parallel,
+            "start_command": shlex.join([str(PROJECT_ROOT / "start.command")]),
+        }
+
+    def snapshot(self) -> dict[str, Any]:
+        with self.lock:
+            return {
+                "type": "snapshot",
+                "worker": self.health(),
+                "items": [item.to_payload() for item in self.items.values()],
+                "library": self.library(),
+            }
+
+    # Commands ------------------------------------------------------------
+
+    def add(self, requests: list[ItemRequest]) -> dict[str, Any]:
+        added: list[str] = []
+        skipped: list[dict[str, str]] = []
+        with self.lock:
+            on_disk = {entry["media_id"] for entry in self.library(fresh=True)}
+            for request in requests:
+                label = display_label(request)
+                if not request.manifest_url.lower().startswith(("https://", "http://")):
+                    raise HTTPException(400, f"{label} has no usable stream link.")
+                if any(it.request.media_id == request.media_id and it.status in PENDING for it in self.items.values()):
+                    skipped.append({"label": label, "reason": "already in the queue"})
+                    continue
+                output = output_path_for(request, self.downloads_dir)
+                if request.media_id in on_disk or output.exists():
+                    skipped.append({"label": label, "reason": "already downloaded"})
+                    continue
+                for old in [it for it in self.items.values() if it.request.media_id == request.media_id]:
+                    self.discard(old)
+                taken = {it.output for it in self.items.values() if it.status in PENDING}
+                stem, number = output.stem, 2
+                while output in taken:
+                    output = output.with_name(f"{stem} ({number}).mkv")
+                    number += 1
+                item = Item(id=uuid4().hex, request=request, output=output)
+                self.items[item.id] = item
+                added.append(item.id)
+            self.changed(save=True)
+        self.pump()
+        return {"added": added, "skipped": skipped}
+
+    def discard(self, item: Item) -> None:
+        self.items.pop(item.id, None)
+        if item.id not in self.threads:
+            shutil.rmtree(self.parts_dir / item.id, ignore_errors=True)
+
+    def cancel(self, item_ids: list[str]) -> None:
+        with self.lock:
+            for item_id in item_ids:
+                item = self.get(item_id)
+                if item.status not in PENDING:
+                    continue
+                item.status = "canceled"
+                item.finished_at = time.time()
+                item.cancel.set()
+                if item.id not in self.threads:
+                    shutil.rmtree(self.parts_dir / item.id, ignore_errors=True)
+            self.changed(save=True)
+        self.pump()
+
+    def retry(self, item_id: str, manifest_url: str | None = None) -> None:
+        with self.lock:
+            item = self.get(item_id)
+            if item.status in ACTIVE or item.id in self.threads:
+                raise HTTPException(409, "This download is still running.")
+            if item.status == "completed":
+                raise HTTPException(409, "This download is already finished.")
+            if manifest_url:
+                item.request.manifest_url = manifest_url
+            else:
+                item.refreshes = 0
+            item.status = "queued"
+            item.error = None
+            self.changed(save=True)
+        self.pump()
+
+    def remove(self, item_id: str) -> None:
+        with self.lock:
+            if self.get(item_id).status in PENDING:
+                raise HTTPException(409, "Cancel the download first.")
+            self.discard(self.items[item_id])
+            self.changed(save=True)
+
+    def clear_finished(self) -> None:
+        with self.lock:
+            for item in [entry for entry in self.items.values() if entry.status in FINISHED]:
+                self.discard(item)
+            self.changed(save=True)
+
+    def set_parallel(self, value: int) -> None:
+        with self.lock:
+            self.max_parallel = value
+            write_json(self.settings_path, {"max_parallel": value})
+            self.changed()
+        self.pump()
+
+    # Running -------------------------------------------------------------
+
+    def pump(self) -> None:
+        """Start queued downloads while there is room."""
+        with self.lock:
+            if self.closing or not self.started:
+                return
+            for item in self.items.values():
+                if len(self.threads) >= self.max_parallel:
+                    break
+                if item.status != "queued" or item.id in self.threads:
+                    continue
+                item.begin()
+                item.status = "downloading"
+                thread = threading.Thread(target=self.run, args=(item,), name=f"item-{item.id[:8]}", daemon=True)
+                self.threads[item.id] = thread
+                thread.start()
+            self.changed(save=True)
+
+    def run(self, item: Item) -> None:
+        work_dir = self.parts_dir / item.id
+        status, error = "completed", None
+        try:
+            Pipeline(item, work_dir, self.config.connections, self.changed).run()
+        except Canceled:
+            status = "queued" if self.closing else "canceled"
+        except LinkExpired:
+            item.refreshes += 1
+            if item.refreshes <= MAX_LINK_REFRESHES:
+                status, error = "needs_link", "The stream link expired. Waiting for a fresh one."
+            else:
+                status, error = "failed", "The site keeps refusing this stream."
+        except (DownloadError, hls.PlaylistError) as problem:
+            status, error = "failed", str(problem)
+        except Exception as problem:  # keep the queue alive whatever happens
+            status, error = "failed", f"{type(problem).__name__}: {problem}"
+
+        with self.lock:
+            self.threads.pop(item.id, None)
+            if item.status == "canceled" and status != "completed":
+                status, error = "canceled", None
+            item.status, item.error = status, error
+            if status == "completed":
+                item.percent = 1.0
+                self.history[str(item.request.media_id)] = str(item.output)
+                write_json(self.history_path, self.history)
+                self.library(fresh=True)
+            if status in FINISHED:
+                item.finished_at = time.time()
+            if status in {"completed", "canceled"} or item.id not in self.items:
+                shutil.rmtree(work_dir, ignore_errors=True)
+            self.changed(save=True)
+        self.pump()
+
+    def open_path(self, raw_path: str, action: str) -> None:
+        path = Path(raw_path).resolve()
+        if path != self.downloads_dir and self.downloads_dir not in path.parents:
+            raise HTTPException(403, "Only files in the downloads folder can be opened.")
+        if not path.exists():
+            raise HTTPException(404, "The file is no longer there.")
+        if sys.platform == "darwin":
+            command = ["open", "-R", str(path)] if action == "reveal" and path.is_file() else ["open", str(path)]
+        else:
+            command = ["xdg-open", str(path.parent if action == "reveal" and path.is_file() else path)]
+        subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+# --------------------------------------------------------------------------- server
+
+
+def allowed_caller(host: str, origin: str) -> bool:
+    """Only this machine, and in a browser only the extension.
+
+    Without this any website could queue downloads through your browser.
+    """
+    host_name = host.rsplit(":", 1)[0]
+    return host_name in LOCAL_HOSTS and (not origin or bool(re.fullmatch(EXTENSION_ORIGIN_PATTERN, origin)))
+
+
+def create_app(manager: Manager) -> FastAPI:
+    clients: set[WebSocket] = set()
+
+    async def broadcast() -> None:
+        while True:
+            await asyncio.sleep(BROADCAST_INTERVAL)
+            if not manager.dirty.is_set() or not clients:
+                continue
+            manager.dirty.clear()
+            payload = await asyncio.to_thread(manager.snapshot)
+            for client in list(clients):
+                try:
+                    await client.send_json(payload)
+                except Exception:
+                    clients.discard(client)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_: FastAPI):
+        manager.start()
+        task = asyncio.create_task(broadcast())
+        yield
+        task.cancel()
+        await asyncio.to_thread(manager.stop)
+
+    app = FastAPI(title="Kinopub Download Worker", version=VERSION, lifespan=lifespan)
+
+    @app.middleware("http")
+    async def guard(request: Request, call_next: Any) -> Any:
+        if not allowed_caller(request.headers.get("host", ""), request.headers.get("origin", "")):
+            return JSONResponse({"detail": "This worker only answers the extension."}, status_code=403)
+        return await call_next(request)
+
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origin_regex=EXTENSION_ORIGIN_PATTERN,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+
+    @app.get("/health")
+    @app.get("/runtime")
+    def health() -> dict[str, Any]:
+        return manager.health()
+
+    @app.get("/queue")
+    def queue() -> dict[str, Any]:
+        return manager.snapshot()
+
+    @app.post("/probe")
+    def probe(payload: ProbeRequest) -> dict[str, Any]:
+        try:
+            return probe_manifest(payload.manifest_url, payload.measure)
+        except LinkExpired as error:
+            raise HTTPException(410, "This stream link has expired. Refresh the page.") from error
+        except (DownloadError, hls.PlaylistError) as error:
+            raise HTTPException(502, str(error)) from error
+
+    @app.post("/queue")
+    def add(payload: QueueRequest) -> dict[str, Any]:
+        return manager.add(payload.items)
+
+    @app.post("/queue/clear")
+    def clear() -> dict[str, Any]:
+        manager.clear_finished()
+        return manager.snapshot()
+
+    @app.post("/queue/cancel")
+    def cancel_all() -> dict[str, Any]:
+        manager.cancel([item.id for item in list(manager.items.values()) if item.status in PENDING])
+        return manager.snapshot()
+
+    @app.post("/queue/{item_id}/cancel")
+    def cancel(item_id: str) -> dict[str, Any]:
+        manager.cancel([item_id])
+        return manager.snapshot()
+
+    @app.post("/queue/{item_id}/retry")
+    def retry(item_id: str) -> dict[str, Any]:
+        manager.retry(item_id)
+        return manager.snapshot()
+
+    @app.post("/queue/{item_id}/link")
+    def link(item_id: str, payload: LinkRequest) -> dict[str, Any]:
+        manager.retry(item_id, payload.manifest_url)
+        return manager.snapshot()
+
+    @app.delete("/queue/{item_id}")
+    def remove(item_id: str) -> dict[str, Any]:
+        manager.remove(item_id)
+        return manager.snapshot()
+
+    @app.post("/settings")
+    def settings(payload: SettingsRequest) -> dict[str, Any]:
+        manager.set_parallel(payload.max_parallel)
+        return manager.health()
+
+    @app.post("/open")
+    def open_file(payload: PathRequest) -> dict[str, Any]:
+        manager.open_path(payload.path, payload.action)
+        return {"ok": True}
+
+    @app.websocket("/ws")
+    async def socket_feed(websocket: WebSocket) -> None:
+        if not allowed_caller(websocket.headers.get("host", ""), websocket.headers.get("origin", "")):
+            await websocket.close(code=1008)
+            return
+        await websocket.accept()
+        await websocket.send_json(await asyncio.to_thread(manager.snapshot))
+        clients.add(websocket)
+        try:
+            while True:
+                await websocket.receive_text()
+        except WebSocketDisconnect:
+            pass
+        finally:
+            clients.discard(websocket)
+
+    return app
+
+
+# --------------------------------------------------------------------------- command line
 
 
 def load_worker_config(path: Path = DEFAULT_CONFIG_PATH) -> WorkerConfig:
     if not path.exists():
         return WorkerConfig()
-
     try:
-        payload = json.loads(path.read_text("utf-8"))
-    except json.JSONDecodeError as exc:
-        raise RuntimeError(f"Invalid worker config at {path}: {exc}") from exc
+        return WorkerConfig(**json.loads(path.read_text("utf-8")))
+    except (TypeError, ValueError) as error:
+        raise RuntimeError(f"Invalid worker config at {path}: {error}") from error
 
-    if not isinstance(payload, dict):
-        raise RuntimeError(f"Invalid worker config at {path}: expected an object.")
 
-    return WorkerConfig(**payload)
-
-
-def is_http_url(value: str) -> bool:
-    return bool(re.match(r"^https?://", value, re.IGNORECASE))
-
-
-def sanitize_file_name(value: str) -> str:
-    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1F]', " ", value)
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    return (cleaned[:180] or "video").strip()
-
-
-def clean_text(value: str | int | None) -> str:
-    return str(value or "").strip()
-
-
-def parse_timestamp_to_seconds(value: str | None) -> float | None:
-    if not value:
-        return None
-    parts = value.split(":")
-    if len(parts) != 3:
-        return None
-    try:
-        hours = int(parts[0])
-        minutes = int(parts[1])
-        seconds = float(parts[2])
-    except ValueError:
-        return None
-    return (hours * 3600) + (minutes * 60) + seconds
-
-
-def format_duration(seconds: int | float | None) -> str | None:
-    if seconds is None:
-        return None
-    total_seconds = int(seconds)
-    hours, remainder = divmod(total_seconds, 3600)
-    minutes, secs = divmod(remainder, 60)
-    if hours > 0:
-        return f"{hours}:{minutes:02d}:{secs:02d}"
-    return f"{minutes}:{secs:02d}"
-
-
-def format_bytes(size: int) -> str:
-    units = ["B", "KB", "MB", "GB", "TB"]
-    value = float(size)
-    for unit in units:
-        if value < 1024 or unit == units[-1]:
-            if unit == "B":
-                return f"{int(value)} {unit}"
-            return f"{value:.1f} {unit}"
-        value /= 1024
-    return f"{int(size)} B"
-
-
-def derive_origin(value: str | None) -> str | None:
-    if not value or not is_http_url(value):
-        return None
-    parsed = urllib.parse.urlparse(value)
-    if not parsed.scheme or not parsed.netloc:
-        return None
-    return f"{parsed.scheme}://{parsed.netloc}"
-
-
-def build_request_headers(page_url: str, observed_headers: dict[str, str] | None) -> dict[str, str]:
-    headers: dict[str, str] = {}
-
-    for key, value in (observed_headers or {}).items():
-        normalized = str(key).strip().lower()
-        header_value = str(value).strip()
-        if not normalized or not header_value:
-            continue
-        if normalized in SAFE_REQUEST_HEADER_NAMES:
-            headers[normalized.title()] = header_value
-
-    if "Referer" not in headers and page_url:
-        headers["Referer"] = page_url
-
-    origin = headers.get("Origin") or derive_origin(page_url)
-    if origin:
-        headers["Origin"] = origin
-
-    if "Accept" not in headers:
-        headers["Accept"] = "*/*"
-
-    return headers
-
-
-def build_headers_block(headers: dict[str, str]) -> str:
-    ordered_keys = ["User-Agent", "Referer", "Origin", "Accept", "Accept-Language", "Cookie"]
-    lines: list[str] = []
-
-    for key in ordered_keys:
-        value = headers.get(key)
-        if value:
-            lines.append(f"{key}: {value}")
-
-    for key, value in headers.items():
-        if key in ordered_keys:
-            continue
-        lines.append(f"{key}: {value}")
-
-    return "\r\n".join(lines) + "\r\n"
-
-
-def split_hls_attribute_list(value: str) -> list[str]:
-    parts: list[str] = []
-    current: list[str] = []
-    quoted = False
-
-    for char in value:
-        if char == '"':
-            quoted = not quoted
-            current.append(char)
-            continue
-        if char == "," and not quoted:
-            part = "".join(current).strip()
-            if part:
-                parts.append(part)
-            current = []
-            continue
-        current.append(char)
-
-    part = "".join(current).strip()
-    if part:
-        parts.append(part)
-    return parts
-
-
-def parse_hls_attribute_list(value: str) -> tuple[dict[str, str], list[str]]:
-    attrs: dict[str, str] = {}
-    order: list[str] = []
-    for part in split_hls_attribute_list(value):
-        if "=" not in part:
-            continue
-        key, raw_value = part.split("=", 1)
-        key = key.strip().upper()
-        if not key:
-            continue
-        parsed_value = raw_value.strip()
-        if len(parsed_value) >= 2 and parsed_value[0] == '"' and parsed_value[-1] == '"':
-            parsed_value = parsed_value[1:-1]
-        attrs[key] = parsed_value
-        order.append(key)
-    return attrs, order
-
-
-def quote_hls_attribute(value: str) -> str:
-    return '"' + value.replace("\\", "\\\\").replace('"', '\\"') + '"'
-
-
-def format_hls_attribute_list(attrs: dict[str, str], order: list[str]) -> str:
-    keys = list(dict.fromkeys([*order, *attrs.keys()]))
-    parts: list[str] = []
-    for key in keys:
-        if key not in attrs:
-            continue
-        value = attrs[key]
-        if key in {"DEFAULT", "AUTOSELECT", "FORCED"} or re.fullmatch(r"\d+(?:\.\d+)?", value):
-            parts.append(f"{key}={value}")
-        else:
-            parts.append(f"{key}={quote_hls_attribute(value)}")
-    return ",".join(parts)
-
-
-def normalize_audio_match_text(value: str | None) -> str:
-    text = clean_text(value).lower()
-    replacements = {
-        "english": "en",
-        "eng": "en",
-        "английский": "en",
-        "английская": "en",
-        "англ": "en",
-        "russian": "ru",
-        "rus": "ru",
-        "русский": "ru",
-        "русская": "ru",
-        "рус": "ru",
-        "original": "orig",
-        "оригинал": "orig",
-    }
-    for source, replacement in replacements.items():
-        text = re.sub(rf"\b{re.escape(source)}\b", replacement, text)
-    text = re.sub(r"[\[\](){},;:/\\|._-]+", " ", text)
-    text = re.sub(r"\s+", " ", text).strip()
-    return text
-
-
-def audio_menu_number(value: str | None) -> int | None:
-    match = re.match(r"^\s*0*(\d+)[.)]\s+", clean_text(value))
-    return int(match.group(1)) if match else None
-
-
-def strip_audio_menu_number(value: str | None) -> str:
-    return re.sub(r"^\s*0*\d+[.)]\s+", "", clean_text(value)).strip()
-
-
-def audio_match_candidates(attrs: dict[str, str]) -> list[str]:
-    name = clean_text(attrs.get("NAME"))
-    language = clean_text(attrs.get("LANGUAGE"))
-    group_id = clean_text(attrs.get("GROUP-ID"))
-    candidates = [
-        name,
-        language,
-        group_id,
-        " ".join(part for part in [name, language] if part),
-        f"{name} [{language}]" if name and language else "",
-        f"{name} ({language})" if name and language else "",
-    ]
-    return unique_strings(candidates)
-
-
-def audio_rendition_score(attrs: dict[str, str], selected_audio_label: str) -> int:
-    requested = normalize_audio_match_text(selected_audio_label)
-    requested_without_number = normalize_audio_match_text(strip_audio_menu_number(selected_audio_label))
-    if not requested:
-        return 0
-
-    normalized_candidates = [normalize_audio_match_text(candidate) for candidate in audio_match_candidates(attrs)]
-    if requested in normalized_candidates:
-        return 120
-
-    normalized_candidates_without_numbers = [
-        normalize_audio_match_text(strip_audio_menu_number(candidate))
-        for candidate in audio_match_candidates(attrs)
-    ]
-    if requested_without_number and requested_without_number in normalized_candidates_without_numbers:
-        return 90
-
-    combined = normalize_audio_match_text(" ".join(audio_match_candidates(attrs)))
-    combined_without_numbers = normalize_audio_match_text(strip_audio_menu_number(combined))
-    requested_tokens = [token for token in requested_without_number.split(" ") if token]
-    if requested_tokens and all(token in combined.split(" ") for token in requested_tokens):
-        return 80
-    if requested_tokens and all(token in combined_without_numbers.split(" ") for token in requested_tokens):
-        return 70
-
-    if combined and (requested in combined or combined in requested):
-        return 60
-    if requested_without_number and combined_without_numbers and (
-        requested_without_number in combined_without_numbers or combined_without_numbers in requested_without_number
-    ):
-        return 50
-
-    return 0
-
-
-def hls_tag_name(line: str) -> str:
-    return line.split(":", 1)[0].strip().upper()
-
-
-def absolutize_hls_uri(master_url: str, uri: str) -> str:
-    return urllib.parse.urljoin(master_url, uri)
-
-
-def absolutize_tag_uri(line: str, master_url: str) -> str:
-    if ":" not in line or "URI=" not in line:
-        return line
-    tag, raw_attrs = line.split(":", 1)
-    attrs, order = parse_hls_attribute_list(raw_attrs)
-    if "URI" not in attrs:
-        return line
-    attrs["URI"] = absolutize_hls_uri(master_url, attrs["URI"])
-    return f"{tag}:{format_hls_attribute_list(attrs, order)}"
-
-
-def fetch_text_url(url: str, headers: dict[str, str]) -> str:
-    request = urllib.request.Request(url, headers=headers)
-    with urllib.request.urlopen(request, timeout=20) as response:
-        data = response.read()
-    return data.decode("utf-8", errors="replace")
-
-
-def rewrite_hls_manifest_for_audio(
-    manifest_url: str,
-    headers: dict[str, str],
-    selected_audio_label: str | None,
-    selected_audio_index: int | None,
-    work_dir: Path,
-) -> tuple[str, int | None, str | None]:
-    label = clean_text(selected_audio_label)
-    if not label:
-        return manifest_url, selected_audio_index, None
-    if not manifest_url.lower().split("?", 1)[0].endswith(".m3u8"):
-        if selected_audio_index is None:
-            raise RuntimeError(f"Selected audio '{label}' cannot be mapped without an HLS manifest.")
-        return manifest_url, selected_audio_index, None
-
-    text = fetch_text_url(manifest_url, headers)
-    lines = text.splitlines()
-    audio_entries: list[tuple[int, dict[str, str], list[str], int]] = []
-
-    for line_number, line in enumerate(lines):
-        if hls_tag_name(line) != "#EXT-X-MEDIA" or ":" not in line:
-            continue
-        _tag, raw_attrs = line.split(":", 1)
-        attrs, order = parse_hls_attribute_list(raw_attrs)
-        if clean_text(attrs.get("TYPE")).upper() != "AUDIO":
-            continue
-        score = audio_rendition_score(attrs, label)
-        audio_entries.append((line_number, attrs, order, score))
-
-    if not audio_entries:
-        if selected_audio_index is None:
-            raise RuntimeError(f"Selected audio '{label}' cannot be mapped because the HLS manifest has no audio renditions.")
-        return manifest_url, selected_audio_index, None
-
-    scored_entries = [entry for entry in audio_entries if entry[3] > 0]
-    if not scored_entries:
-        available = ", ".join(
-            candidate
-            for _line_number, attrs, _order, _score in audio_entries
-            for candidate in [clean_text(attrs.get("NAME")) or clean_text(attrs.get("LANGUAGE"))]
-            if candidate
-        )
-        raise RuntimeError(
-            f"Selected audio '{label}' was not found in the HLS manifest"
-            + (f". Available manifest audio: {available}" if available else ".")
-        )
-
-    best_score = max(entry[3] for entry in scored_entries)
-    best_entries = [entry for entry in scored_entries if entry[3] == best_score]
-    selected_entry = best_entries[0]
-    if len(best_entries) > 1:
-        ordinal = audio_menu_number(label)
-        if ordinal is not None and 1 <= ordinal <= len(audio_entries):
-            ordinal_entry = audio_entries[ordinal - 1]
-            if ordinal_entry[3] > 0:
-                selected_entry = ordinal_entry
-            else:
-                raise RuntimeError(f"Selected audio '{label}' did not match manifest audio entry {ordinal}.")
-        else:
-            available = ", ".join(
-                candidate
-                for _line_number, attrs, _order, _score in audio_entries
-                for candidate in [clean_text(attrs.get("NAME")) or clean_text(attrs.get("LANGUAGE"))]
-                if candidate
-            )
-            raise RuntimeError(
-                f"Selected audio '{label}' matched multiple HLS audio renditions"
-                + (f": {available}" if available else ".")
-            )
-
-    selected_line_number, selected_attrs, selected_order, _score = selected_entry
-    selected_group_id = clean_text(selected_attrs.get("GROUP-ID"))
-    rewritten_lines: list[str] = []
-    skip_next_uri = False
-
-    for line_number, line in enumerate(lines):
-        if not line.strip():
-            rewritten_lines.append(line)
-            continue
-
-        if line.startswith("#"):
-            if hls_tag_name(line) == "#EXT-X-I-FRAME-STREAM-INF":
-                continue
-
-            if hls_tag_name(line) == "#EXT-X-MEDIA" and ":" in line:
-                tag, raw_attrs = line.split(":", 1)
-                attrs, order = parse_hls_attribute_list(raw_attrs)
-                media_type = clean_text(attrs.get("TYPE")).upper()
-                if media_type == "SUBTITLES":
-                    continue
-                if media_type == "AUDIO":
-                    if line_number != selected_line_number:
-                        continue
-                    attrs["DEFAULT"] = "YES"
-                    attrs["AUTOSELECT"] = "YES"
-                    if "URI" in attrs:
-                        attrs["URI"] = absolutize_hls_uri(manifest_url, attrs["URI"])
-                    rewritten_lines.append(f"{tag}:{format_hls_attribute_list(attrs, order)}")
-                    continue
-
-            if hls_tag_name(line) == "#EXT-X-STREAM-INF" and ":" in line:
-                tag, raw_attrs = line.split(":", 1)
-                attrs, order = parse_hls_attribute_list(raw_attrs)
-                variant_audio_group = clean_text(attrs.get("AUDIO"))
-                if selected_group_id and variant_audio_group and variant_audio_group != selected_group_id:
-                    skip_next_uri = True
-                    continue
-                attrs.pop("SUBTITLES", None)
-                rewritten_lines.append(f"{tag}:{format_hls_attribute_list(attrs, order)}")
-                continue
-
-            rewritten_lines.append(absolutize_tag_uri(line, manifest_url))
-            continue
-
-        if skip_next_uri:
-            skip_next_uri = False
-            continue
-
-        rewritten_lines.append(absolutize_hls_uri(manifest_url, line.strip()))
-
-    if selected_group_id:
-        normalized_group = normalize_audio_match_text(selected_group_id)
-        has_selected_group_variant = any(
-            hls_tag_name(line) == "#EXT-X-STREAM-INF"
-            and ":" in line
-            and normalize_audio_match_text(parse_hls_attribute_list(line.split(":", 1)[1])[0].get("AUDIO")) == normalized_group
-            for line in rewritten_lines
-        )
-        if not has_selected_group_variant:
-            if selected_audio_index is None:
-                raise RuntimeError(f"Selected audio '{label}' cannot be mapped to a playable HLS variant.")
-            return manifest_url, selected_audio_index, None
-
-    work_dir.mkdir(parents=True, exist_ok=True)
-    rewritten_path = work_dir / f"selected-audio-{uuid4().hex}.m3u8"
-    rewritten_path.write_text("\n".join(rewritten_lines) + "\n", encoding="utf-8")
-    return str(rewritten_path), 0, f"Using HLS audio rendition: {label}"
-
-
-def build_ffmpeg_args(
-    manifest_url: str,
-    output_path: Path,
-    headers_block: str,
-    selected_audio_index: int | None,
-) -> list[str]:
-    local_manifest = not is_http_url(manifest_url)
-    args = [
-        "-hide_banner",
-        "-loglevel",
-        "info",
-        "-y",
-    ]
-
-    if local_manifest:
-        args.extend([
-            "-protocol_whitelist",
-            "file,http,https,tcp,tls,crypto,data",
-        ])
-    else:
-        args.extend(["-headers", headers_block])
-
-    args.extend([
-        "-i",
-        manifest_url,
-        "-map",
-        "0:v:0",
-    ])
-
-    if selected_audio_index is not None:
-        args.extend(["-map", f"0:a:{selected_audio_index}?"])
-    else:
-        args.extend(["-map", "0:a:0?"])
-
-    args.extend(["-c", "copy", "-dn", str(output_path)])
-    return args
-
-
-def build_log_path(output_path: Path) -> Path:
-    return output_path.with_suffix(output_path.suffix + ".ffmpeg.log")
-
-
-def cleanup_partial_output(output_path: Path) -> None:
-    output_path.unlink(missing_ok=True)
-
-
-def load_log_text(path: Path | None) -> str:
-    if not path or not path.exists():
-        return ""
-    try:
-        return path.read_text("utf-8", errors="replace")
-    except OSError:
-        return ""
-
-
-def is_stale_manifest_failure(log_text: str) -> bool:
-    return any(marker in log_text for marker in STALE_MANIFEST_FAILURE_MARKERS)
-
-
-def normalize_item_kind(value: str | None) -> str:
-    return "episode" if clean_text(value).lower() == "episode" else "movie"
-
-
-def parse_item_id_from_page(value: str) -> int | None:
-    match = ITEM_PAGE_PATTERN.search(value)
-    if not match:
-        return None
-    try:
-        return int(match.group(1))
-    except ValueError:
-        return None
-
-
-def parse_season_episode_from_page(value: str) -> tuple[int | None, int | None]:
-    match = ITEM_EPISODE_PATTERN.search(value)
-    if not match:
-        return None, None
-    try:
-        return int(match.group(1)), int(match.group(2))
-    except ValueError:
-        return None, None
-
-
-def resolve_request_media_context(
-    request: PreparedItemRequest,
-) -> tuple[str, int | None, int | None]:
-    season_from_page, episode_from_page = parse_season_episode_from_page(request.page)
-    season_number = request.season_number if request.season_number is not None else season_from_page
-    episode_number = request.episode_number if request.episode_number is not None else episode_from_page
-
-    kind = normalize_item_kind(request.kind)
-    if kind != "episode" and season_number is not None and episode_number is not None:
-        if season_number > 0 or episode_number > 1:
-            kind = "episode"
-
-    return kind, season_number, episode_number
-
-
-def choose_display_label(request: PreparedItemRequest) -> str:
-    if clean_text(request.queue_label):
-        return clean_text(request.queue_label)
-
-    kind, season_number, episode_number = resolve_request_media_context(request)
-    if kind == "episode":
-        show_title = clean_text(request.show_title or request.title)
-        season = season_number if season_number is not None else 0
-        episode = episode_number if episode_number is not None else 0
-        code = f"S{season:02d}E{episode:02d}"
-        episode_title = clean_text(request.episode_title)
-        if episode_title:
-            return f"{show_title} · {code} · {episode_title}"
-        return f"{show_title} · {code}"
-
-    title = clean_text(request.title)
-    subtitle = clean_text(request.subtitle)
-    year = clean_text(request.year)
-    chunks = [title]
-    if subtitle and subtitle.lower() != title.lower():
-        chunks.append(subtitle)
-    if year:
-        chunks.append(year)
-    return " · ".join(chunk for chunk in chunks if chunk) or request.page
-
-
-def build_movie_base_name(request: PreparedItemRequest) -> str:
-    title = clean_text(request.title)
-    subtitle = clean_text(request.subtitle)
-    if title and subtitle and subtitle.lower() != title.lower():
-        return f"{title} - {subtitle}"
-    return title or sanitize_file_name(request.page)
-
-
-def build_movie_output_path(request: PreparedItemRequest, output_dir: Path) -> Path:
-    base_name = sanitize_file_name(build_movie_base_name(request))
-    year = clean_text(request.year)
-    folder_name = f"{base_name} ({year})" if year else base_name
-    file_name = f"{base_name} ({year})" if year else base_name
-    return output_dir / sanitize_file_name(folder_name) / f"{sanitize_file_name(file_name)}.mkv"
-
-
-def build_episode_output_path(request: PreparedItemRequest, output_dir: Path) -> Path:
-    show_title = sanitize_file_name(clean_text(request.show_title or request.title) or "Show")
-    _, resolved_season_number, resolved_episode_number = resolve_request_media_context(request)
-    season_number = resolved_season_number if resolved_season_number is not None else 0
-    episode_number = resolved_episode_number if resolved_episode_number is not None else 0
-    episode_title = clean_text(request.episode_title)
-    base_name = f"{show_title} - S{season_number:02d}E{episode_number:02d}"
-    if episode_title:
-        base_name = f"{base_name} - {sanitize_file_name(episode_title)}"
-    season_dir = output_dir / show_title / f"Season {season_number:02d}"
-    return season_dir / f"{sanitize_file_name(base_name)}.mkv"
-
-
-def resolve_output_path(
-    request: PreparedItemRequest,
-    output_dir: Path,
-    reserved_paths: set[Path],
-    *,
-    existing_output_path: Path | None = None,
-) -> Path:
-    if request.output:
-        path = Path(request.output).expanduser().resolve()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        return path
-
-    if existing_output_path is not None:
-        existing_output_path.parent.mkdir(parents=True, exist_ok=True)
-        return existing_output_path
-
+def build_extension(output_dir: Path) -> tuple[Path, Path]:
+    if not (EXTENSION_DIR / "manifest.json").exists():
+        raise RuntimeError(f"Extension manifest was not found in {EXTENSION_DIR}")
     output_dir.mkdir(parents=True, exist_ok=True)
-    kind, _, _ = resolve_request_media_context(request)
-    candidate = (
-        build_episode_output_path(request, output_dir)
-        if kind == "episode"
-        else build_movie_output_path(request, output_dir)
-    )
-    candidate = candidate.resolve()
-    candidate.parent.mkdir(parents=True, exist_ok=True)
-
-    if candidate not in reserved_paths:
-        return candidate
-
-    stem = candidate.stem
-    suffix = candidate.suffix
-    index = 2
-    while True:
-        alternative = candidate.with_name(f"{stem} ({index}){suffix}")
-        if alternative not in reserved_paths:
-            return alternative
-        index += 1
-
-
-def build_downloads_payload() -> list[dict[str, Any]]:
-    DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    items: list[dict[str, Any]] = []
-    for file_path in sorted(DEFAULT_OUTPUT_DIR.rglob("*.mkv"), key=lambda entry: entry.stat().st_mtime, reverse=True):
-        stat = file_path.stat()
-        items.append(
-            {
-                "name": file_path.name,
-                "path": str(file_path),
-                "relative_path": str(file_path.relative_to(DEFAULT_OUTPUT_DIR)),
-                "size": format_bytes(stat.st_size),
-                "modified_at": stat.st_mtime,
-            }
-        )
-    return items
-
-
-def unique_strings(values: list[str] | Any) -> list[str]:
-    seen: set[str] = set()
-    result: list[str] = []
-    for value in values:
-        if not value or value in seen:
-            continue
-        seen.add(value)
-        result.append(value)
-    return result
-
-
-class WorkerManager:
-    def __init__(self, config: WorkerConfig) -> None:
-        self.config = config
-        self.jobs: dict[str, JobState] = {}
-        self.ui_clients: set[WebSocket] = set()
-        self.started_at = time.time()
-        DEFAULT_OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-        DEFAULT_JOBS_DIR.mkdir(parents=True, exist_ok=True)
-
-    def runtime_payload(self) -> dict[str, Any]:
-        active_jobs = [job for job in self.jobs.values() if job.status not in {"completed", "failed", "stopped"}]
-        needs_source_count = sum(
-            1
-            for job in self.jobs.values()
-            for item in job.items
-            if item.status == "needs_source_tab"
-        )
-        return {
-            "worker": {
-                "host": self.config.host,
-                "port": self.config.port,
-                "started_at": self.started_at,
-                "downloads_dir": str(DEFAULT_OUTPUT_DIR),
-            },
-            "jobs": {
-                "total": len(self.jobs),
-                "active": len(active_jobs),
-                "needs_source_tab": needs_source_count,
-            },
-        }
-
-    def metadata_from_request(self, request: PreparedItemRequest) -> dict[str, Any]:
-        item_id = request.item_id if request.item_id is not None else parse_item_id_from_page(request.page)
-        kind, season_number, episode_number = resolve_request_media_context(request)
-        return {
-            "page": request.page,
-            "item_id": item_id,
-            "title": clean_text(request.title),
-            "subtitle": clean_text(request.subtitle) or None,
-            "full_title": clean_text(request.full_title) or None,
-            "queue_label": clean_text(request.queue_label) or None,
-            "year": clean_text(request.year) or None,
-            "duration": clean_text(request.duration) or None,
-            "poster": clean_text(request.poster) or None,
-            "kind": kind,
-            "show_title": clean_text(request.show_title or request.title) or None if kind == "episode" else None,
-            "season_number": season_number if kind == "episode" else None,
-            "episode_number": episode_number if kind == "episode" else None,
-            "episode_title": clean_text(request.episode_title) or None if kind == "episode" else None,
-            "audio_tracks": list(request.audio_tracks or []),
-            "audio_label": clean_text(request.audio_label) or None,
-        }
-
-    def all_reserved_output_paths(self, exclude_item: JobItemState | None = None) -> set[Path]:
-        reserved: set[Path] = set()
-        for job in self.jobs.values():
-            for item in job.items:
-                if item is exclude_item or item.output_path is None:
-                    continue
-                reserved.add(item.output_path)
-        return reserved
-
-    def build_prepared_download(
-        self,
-        request: PreparedItemRequest,
-        *,
-        existing_output_path: Path | None = None,
-        exclude_item: JobItemState | None = None,
-    ) -> PreparedDownload:
-        if not is_http_url(request.page):
-            raise HTTPException(status_code=400, detail="Expected a full https://kino.pub/item/view/... URL.")
-
-        manifest_url = clean_text(request.manifest_url)
-        if not is_http_url(manifest_url):
-            raise HTTPException(status_code=400, detail="Prepared item is missing a valid manifest_url.")
-
-        reserved_paths = self.all_reserved_output_paths(exclude_item=exclude_item)
-        output_path = resolve_output_path(
-            request,
-            DEFAULT_OUTPUT_DIR,
-            reserved_paths,
-            existing_output_path=existing_output_path,
-        )
-        if output_path.exists() and existing_output_path is None:
-            raise HTTPException(status_code=409, detail=f"Output file already exists: {output_path}")
-
-        request_headers = {
-            str(key): str(value)
-            for key, value in (request.request_headers or {}).items()
-            if clean_text(key) and clean_text(value)
-        }
-
-        return PreparedDownload(
-            manifest_url=manifest_url,
-            request_headers=request_headers,
-            page_url=request.page,
-            output_path=output_path,
-            selected_audio_index=request.selected_audio_index,
-            selected_audio_label=clean_text(request.audio_label) or None,
-            metadata=self.metadata_from_request(request),
-        )
-
-    def build_job_excerpt(self, job: JobState) -> str:
-        lines = list(job.session_lines)[-36:]
-        for item in job.items:
-            if not item.recent_lines:
-                continue
-            lines.append(f"[{item.display_label}]")
-            lines.extend(list(item.recent_lines)[-6:])
-        return "\n".join(lines[-72:]).strip()
-
-    def build_item_payload(self, item: JobItemState) -> dict[str, Any]:
-        metadata = item.prepared.metadata
-        progress = item.progress.to_payload(item.display_label)
-        return {
-            "id": item.id,
-            "page": metadata.get("page"),
-            "item_id": metadata.get("item_id"),
-            "label": item.display_label,
-            "title": metadata.get("title"),
-            "subtitle": metadata.get("subtitle"),
-            "full_title": metadata.get("full_title"),
-            "queue_label": metadata.get("queue_label"),
-            "year": metadata.get("year"),
-            "duration": metadata.get("duration"),
-            "poster": metadata.get("poster"),
-            "kind": metadata.get("kind"),
-            "show_title": metadata.get("show_title"),
-            "season_number": metadata.get("season_number"),
-            "episode_number": metadata.get("episode_number"),
-            "episode_title": metadata.get("episode_title"),
-            "audio_tracks": list(metadata.get("audio_tracks") or []),
-            "audio_label": metadata.get("audio_label"),
-            "selected_audio_index": item.prepared.selected_audio_index,
-            "selected_audio_label": item.prepared.selected_audio_label,
-            "status": item.status,
-            "error": item.error,
-            "output_path": str(item.output_path) if item.output_path else None,
-            "log_path": str(item.log_path) if item.log_path else None,
-            "progress": progress,
-            "recent_log": "\n".join(item.recent_lines),
-        }
-
-    def build_job_payload(self, job: JobState) -> dict[str, Any]:
-        progress_items = [item.progress.to_payload(item.display_label) for item in job.items]
-        overall_values: list[float] = []
-        for item in job.items:
-            if item.status == "completed":
-                overall_values.append(1.0)
-                continue
-            percent = item.progress.percent()
-            overall_values.append(percent if percent is not None else 0.0)
-        overall_percent = sum(overall_values) / len(overall_values) if overall_values else None
-        outputs = [str(item.output_path) for item in job.items if item.output_path]
-        return {
-            "id": job.id,
-            "status": job.status,
-            "created_at": job.created_at,
-            "finished_at": job.finished_at,
-            "error": job.error,
-            "stop_requested": job.stop_requested,
-            "items": [self.build_item_payload(item) for item in job.items],
-            "outputs": outputs,
-            "progress_items": progress_items,
-            "overall_progress": {
-                "percent": overall_percent,
-                "percent_label": f"{round(overall_percent * 100)}%" if overall_percent is not None else None,
-                "determinate": overall_percent is not None,
-            }
-            if overall_percent is not None
-            else None,
-            "log_excerpt": self.build_job_excerpt(job),
-        }
-
-    def snapshot_payload(self) -> dict[str, Any]:
-        jobs = sorted(self.jobs.values(), key=lambda job: job.created_at, reverse=True)
-        return {
-            "type": "snapshot",
-            "runtime": self.runtime_payload(),
-            "jobs": [self.build_job_payload(job) for job in jobs],
-            "downloads": build_downloads_payload(),
-        }
-
-    async def broadcast_snapshot(self) -> None:
-        if not self.ui_clients:
-            return
-        payload = self.snapshot_payload()
-        stale: list[WebSocket] = []
-        for websocket in list(self.ui_clients):
-            try:
-                await websocket.send_json(payload)
-            except RuntimeError:
-                stale.append(websocket)
-        for websocket in stale:
-            self.ui_clients.discard(websocket)
-
-    async def register_ui(self, websocket: WebSocket) -> None:
-        await websocket.accept()
-        self.ui_clients.add(websocket)
-        await websocket.send_json(self.snapshot_payload())
-
-    async def unregister_ui(self, websocket: WebSocket) -> None:
-        self.ui_clients.discard(websocket)
-
-    def log_event(self, job: JobState, message: str, *, item: JobItemState | None = None) -> None:
-        timestamp = time.strftime("%H:%M:%S")
-        line = f"[{timestamp}] {message}"
-        job.session_lines.append(line)
-        if item is not None:
-            item.recent_lines.append(line)
-
-    def refresh_job_state(self, job: JobState) -> None:
-        statuses = [item.status for item in job.items]
-        active = {"queued", "downloading", "retrying"}
-        if any(status in active for status in statuses):
-            if any(status in {"downloading", "retrying"} for status in statuses):
-                job.status = "downloading"
-            else:
-                job.status = "queued"
-            job.finished_at = None
-        elif all(status == "completed" for status in statuses):
-            job.status = "completed"
-            job.finished_at = time.time()
-        elif job.stop_requested or all(status == "stopped" for status in statuses):
-            job.status = "stopped"
-            job.finished_at = time.time()
-        elif any(status == "needs_source_tab" for status in statuses):
-            job.status = "needs_source_tab"
-            job.finished_at = None
-        elif any(status == "failed" for status in statuses):
-            job.status = "failed"
-            job.finished_at = time.time()
-        else:
-            job.status = "queued"
-            job.finished_at = None
-
-        errors = unique_strings(item.error for item in job.items if item.error)
-        job.error = "; ".join(errors) if errors else None
-
-    def schedule_item(self, job: JobState, item: JobItemState) -> None:
-        if item.task is not None and not item.task.done():
-            return
-        item.task = asyncio.create_task(self.run_item_download(job, item), name=f"download-item-{item.id}")
-
-    async def create_job(self, request: CreateJobRequest) -> JobState:
-        if request.timeout <= 0:
-            raise HTTPException(status_code=400, detail="timeout must be a positive number.")
-
-        items: list[JobItemState] = []
-        for prepared_item in request.items:
-            prepared = self.build_prepared_download(prepared_item)
-            item = JobItemState(
-                id=f"item-{uuid4().hex}",
-                request=prepared_item,
-                prepared=prepared,
-                output_path=prepared.output_path,
-            )
-            items.append(item)
-
-        job = JobState(
-            id=f"job-{uuid4().hex}",
-            created_at=time.time(),
-            timeout=request.timeout,
-            items=items,
-            status="queued",
-        )
-        self.jobs[job.id] = job
-        self.log_event(job, f"Queued {len(job.items)} item(s).")
-        for item in job.items:
-            self.schedule_item(job, item)
-        self.refresh_job_state(job)
-        await self.broadcast_snapshot()
-        return job
-
-    async def stop_job(self, job_id: str) -> JobState:
-        job = self.jobs.get(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail="Job not found.")
-
-        if job.status in {"completed", "failed", "stopped"}:
-            return job
-
-        job.stop_requested = True
-        self.log_event(job, "Stop requested.")
-        for item in job.items:
-            if item.process is not None:
-                item.process.terminate()
-            elif item.status not in {"completed", "failed", "stopped"}:
-                item.status = "stopped"
-                item.error = "Stopped by user."
-        self.refresh_job_state(job)
-        await self.broadcast_snapshot()
-        return job
-
-    async def resume_item(self, job_id: str, item_id: str, payload: PreparedItemRequest) -> JobState:
-        job = self.jobs.get(job_id)
-        if job is None:
-            raise HTTPException(status_code=404, detail="Job not found.")
-
-        item = next((entry for entry in job.items if entry.id == item_id), None)
-        if item is None:
-            raise HTTPException(status_code=404, detail="Job item not found.")
-
-        if item.status not in {"needs_source_tab", "failed"}:
-            raise HTTPException(status_code=409, detail="This item is not resumable right now.")
-
-        existing_item_id = item.prepared.metadata.get("item_id")
-        new_item_id = payload.item_id if payload.item_id is not None else parse_item_id_from_page(payload.page)
-        if existing_item_id is not None and new_item_id is not None and int(existing_item_id) != int(new_item_id):
-            raise HTTPException(status_code=409, detail="The current page does not match the queued item.")
-
-        prepared = self.build_prepared_download(
-            payload,
-            existing_output_path=item.output_path,
-            exclude_item=item,
-        )
-        cleanup_partial_output(prepared.output_path)
-
-        item.request = payload
-        item.prepared = prepared
-        item.output_path = prepared.output_path
-        item.status = "queued"
-        item.error = None
-        item.log_path = None
-        item.progress = ProgressState()
-        item.recent_lines.clear()
-        item.attempt = 0
-
-        job.stop_requested = False
-        job.finished_at = None
-        self.log_event(job, f"Resumed {item.display_label} from the current Kino.pub page.", item=item)
-        self.schedule_item(job, item)
-        self.refresh_job_state(job)
-        await self.broadcast_snapshot()
-        return job
-
-    async def run_item_download(self, job: JobState, item: JobItemState) -> None:
-        try:
-            for attempt in range(1, DEFAULT_DOWNLOAD_ATTEMPTS + 1):
-                if job.stop_requested:
-                    raise JobStoppedError()
-
-                item.attempt = attempt
-                try:
-                    await self.run_download_attempt(job, item, attempt)
-                    return
-                except JobStoppedError:
-                    item.status = "stopped"
-                    item.error = "Stopped by user."
-                    raise
-                except Exception as exc:
-                    item.error = str(exc)
-                    log_text = load_log_text(item.log_path)
-                    cleanup_partial_output(item.output_path)
-
-                    if job.stop_requested:
-                        item.status = "stopped"
-                        item.error = "Stopped by user."
-                        raise JobStoppedError() from exc
-
-                    if is_stale_manifest_failure(log_text):
-                        item.status = "needs_source_tab"
-                        item.error = (
-                            "This download needs a fresh manifest from the current Kino.pub page. "
-                            "Reopen the item and resume it from the extension."
-                        )
-                        self.log_event(job, f"{item.display_label} needs a fresh source tab.", item=item)
-                        await self.broadcast_snapshot()
-                        return
-
-                    if attempt < DEFAULT_DOWNLOAD_ATTEMPTS:
-                        item.status = "retrying"
-                        self.log_event(
-                            job,
-                            f"Retrying {item.display_label} ({attempt + 1}/{DEFAULT_DOWNLOAD_ATTEMPTS}).",
-                            item=item,
-                        )
-                        await self.broadcast_snapshot()
-                        continue
-
-                    item.status = "failed"
-                    self.log_event(job, f"{item.display_label} failed: {exc}", item=item)
-                    await self.broadcast_snapshot()
-                    return
-        except JobStoppedError:
-            pass
-        finally:
-            item.task = None
-            self.refresh_job_state(job)
-            await self.broadcast_snapshot()
-
-    async def run_download_attempt(self, job: JobState, item: JobItemState, attempt: int) -> None:
-        prepared = item.prepared
-        if item.output_path is None:
-            raise RuntimeError("Prepared output path is missing.")
-        if job.stop_requested:
-            raise JobStoppedError()
-
-        headers = build_request_headers(prepared.page_url, prepared.request_headers)
-        headers_block = build_headers_block(headers)
-        manifest_url, selected_audio_index, audio_note = rewrite_hls_manifest_for_audio(
-            manifest_url=prepared.manifest_url,
-            headers=headers,
-            selected_audio_label=prepared.selected_audio_label,
-            selected_audio_index=prepared.selected_audio_index,
-            work_dir=DEFAULT_JOBS_DIR / job.id / item.id,
-        )
-        ffmpeg_args = build_ffmpeg_args(
-            manifest_url=manifest_url,
-            output_path=prepared.output_path,
-            headers_block=headers_block,
-            selected_audio_index=selected_audio_index,
-        )
-
-        item.status = "downloading"
-        item.progress = ProgressState()
-        item.recent_lines.clear()
-        item.log_path = build_log_path(prepared.output_path)
-        item.log_path.parent.mkdir(parents=True, exist_ok=True)
-        if audio_note:
-            self.log_event(job, audio_note, item=item)
-        self.log_event(job, f"Started ffmpeg for {item.display_label}", item=item)
-        await self.broadcast_snapshot()
-
-        process = await asyncio.create_subprocess_exec(
-            "ffmpeg",
-            *ffmpeg_args,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.STDOUT,
-        )
-        item.process = process
-
-        try:
-            with item.log_path.open("w", encoding="utf-8") as log_handle:
-                while True:
-                    line = await process.stdout.readline() if process.stdout is not None else b""
-                    if not line:
-                        break
-                    text = line.decode("utf-8", errors="replace").rstrip()
-                    log_handle.write(text + "\n")
-                    log_handle.flush()
-                    if text:
-                        item.recent_lines.append(text)
-                    changed = item.progress.apply_line(text)
-                    should_broadcast = changed and (time.time() - item.progress.last_emit_at) >= 0.5
-                    if should_broadcast:
-                        item.progress.last_emit_at = time.time()
-                        await self.broadcast_snapshot()
-
-            return_code = await process.wait()
-        finally:
-            item.process = None
-
-        if job.stop_requested:
-            raise JobStoppedError()
-
-        if return_code != 0:
-            raise RuntimeError(f"ffmpeg exited with code {return_code}.")
-
-        item.progress.mark_complete()
-        item.status = "completed"
-        item.error = None
-        self.log_event(job, f"Completed {item.display_label}", item=item)
-        await self.broadcast_snapshot()
-
-
-CONFIG = load_worker_config()
-MANAGER = WorkerManager(CONFIG)
-APP = FastAPI(title="Kinopub Download Worker")
-APP.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-
-@APP.get("/health")
-async def health() -> dict[str, Any]:
-    return {
-        "ok": True,
-        "time": time.time(),
-        "downloads_dir": str(DEFAULT_OUTPUT_DIR),
-    }
-
-
-@APP.get("/runtime")
-async def runtime() -> dict[str, Any]:
-    return MANAGER.runtime_payload()
-
-
-@APP.get("/jobs")
-async def jobs() -> dict[str, Any]:
-    ordered_jobs = sorted(MANAGER.jobs.values(), key=lambda job: job.created_at, reverse=True)
-    return {"jobs": [MANAGER.build_job_payload(job) for job in ordered_jobs]}
-
-
-@APP.get("/jobs/{job_id}")
-async def job_detail(job_id: str) -> dict[str, Any]:
-    job = MANAGER.jobs.get(job_id)
-    if job is None:
-        raise HTTPException(status_code=404, detail="Job not found.")
-    return MANAGER.build_job_payload(job)
-
-
-@APP.post("/jobs")
-async def create_job(payload: CreateJobRequest) -> dict[str, Any]:
-    job = await MANAGER.create_job(payload)
-    return {"job": MANAGER.build_job_payload(job)}
-
-
-@APP.post("/jobs/{job_id}/stop")
-async def stop_job(job_id: str) -> dict[str, Any]:
-    job = await MANAGER.stop_job(job_id)
-    return {"job": MANAGER.build_job_payload(job)}
-
-
-@APP.post("/jobs/{job_id}/items/{item_id}/resume")
-async def resume_job_item(job_id: str, item_id: str, payload: PreparedItemRequest) -> dict[str, Any]:
-    job = await MANAGER.resume_item(job_id, item_id, payload)
-    return {"job": MANAGER.build_job_payload(job)}
-
-
-@APP.get("/downloads")
-async def downloads() -> dict[str, Any]:
-    return {"downloads": build_downloads_payload()}
-
-
-@APP.websocket("/ws/ui")
-async def ui_socket(websocket: WebSocket) -> None:
-    await MANAGER.register_ui(websocket)
+    unpacked_dir = output_dir / "kinopub-downloader-extension"
+    zip_path = output_dir / "kinopub-downloader-extension.zip"
+    if unpacked_dir.exists():
+        shutil.rmtree(unpacked_dir)
+    shutil.copytree(EXTENSION_DIR, unpacked_dir, ignore=shutil.ignore_patterns(".DS_Store", "*.map"))
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        for path in sorted(unpacked_dir.rglob("*")):
+            if path.is_file():
+                archive.write(path, path.relative_to(unpacked_dir))
+    return unpacked_dir, zip_path
+
+
+def port_in_use(host: str, port: int) -> bool:
     try:
-        while True:
-            await websocket.receive_text()
-    except WebSocketDisconnect:
-        await MANAGER.unregister_ui(websocket)
-
-
-def can_connect(host: str, port: int) -> bool:
-    try:
-        with socket_connection(host, port, timeout=0.4):
+        with socket.create_connection((host, port), timeout=0.4):
             return True
     except OSError:
         return False
 
 
-class socket_connection:
-    def __init__(self, host: str, port: int, timeout: float) -> None:
-        import socket
-
-        self.socket = socket.create_connection((host, port), timeout=timeout)
-
-    def __enter__(self) -> Any:
-        return self.socket
-
-    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
-        self.socket.close()
-
-
-def build_extension(output_dir: Path) -> tuple[Path, Path]:
-    if not EXTENSION_DIR.exists():
-        raise RuntimeError(f"Extension directory does not exist: {EXTENSION_DIR}")
-
-    manifest_path = EXTENSION_DIR / "manifest.json"
-    if not manifest_path.exists():
-        raise RuntimeError(f"Extension manifest was not found: {manifest_path}")
-
-    output_dir.mkdir(parents=True, exist_ok=True)
-    unpacked_dir = output_dir / "kinopub-downloader-extension"
-    zip_path = output_dir / "kinopub-downloader-extension.zip"
-
-    if unpacked_dir.exists():
-        shutil.rmtree(unpacked_dir)
-    shutil.copytree(
-        EXTENSION_DIR,
-        unpacked_dir,
-        ignore=shutil.ignore_patterns(".DS_Store", "*.map"),
-    )
-
-    if zip_path.exists():
-        zip_path.unlink()
-
-    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as archive:
-        for path in sorted(unpacked_dir.rglob("*")):
-            if path.is_dir():
-                continue
-            archive.write(path, path.relative_to(unpacked_dir))
-
-    return unpacked_dir, zip_path
-
-
-def parse_args(argv: list[str]) -> argparse.Namespace:
+def main() -> None:
     parser = argparse.ArgumentParser(description="Kinopub download worker")
     parser.add_argument("command", nargs="?", default="serve", choices=["serve", "build-extension"])
-    parser.add_argument("--host", default=None)
-    parser.add_argument("--port", type=int, default=None)
-    parser.add_argument("--output-dir", default=None)
-    return parser.parse_args(argv)
+    parser.add_argument("--host")
+    parser.add_argument("--port", type=int)
+    parser.add_argument("--downloads-dir", help="where finished videos go")
+    parser.add_argument("--runtime-dir", type=Path, default=DEFAULT_RUNTIME_DIR, help="queue and partial downloads")
+    parser.add_argument("--output-dir", type=Path, default=DEFAULT_DIST_DIR, help="used by build-extension")
+    args = parser.parse_args()
 
-
-def run_server(host: str, port: int) -> None:
-    if can_connect(host, port):
-        raise RuntimeError(f"Port {port} is already in use on {host}.")
-    MANAGER.config = WorkerConfig(host=host, port=port)
-    uvicorn.run(APP, host=host, port=port, log_level="info")
-
-
-def main() -> None:
-    args = parse_args(sys.argv[1:])
     if args.command == "build-extension":
-        output_dir = Path(args.output_dir).expanduser().resolve() if args.output_dir else DEFAULT_DIST_DIR
-        unpacked_dir, zip_path = build_extension(output_dir)
-        print(f"Unpacked extension: {unpacked_dir}")
-        print(f"Packaged extension: {zip_path}")
+        unpacked_dir, zip_path = build_extension(args.output_dir.expanduser().resolve())
+        print(f"Unpacked extension: {unpacked_dir}\nPackaged extension: {zip_path}")
         return
 
-    host = args.host or CONFIG.host
-    port = args.port or CONFIG.port
-    run_server(host, port)
+    config = load_worker_config()
+    overrides = {"host": args.host, "port": args.port, "downloads_dir": args.downloads_dir}
+    config = config.model_copy(update={key: value for key, value in overrides.items() if value})
+    if port_in_use(config.host, config.port):
+        sys.exit(f"Port {config.port} is already in use. Is the worker already running?")
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        print("Warning: ffmpeg was not found. Install it with: brew install ffmpeg", file=sys.stderr)
+    manager = Manager(config, args.runtime_dir.expanduser().resolve())
+    uvicorn.run(create_app(manager), host=config.host, port=config.port, log_level="warning")
 
 
 if __name__ == "__main__":

@@ -1,404 +1,201 @@
-const MANIFEST_PATTERN = /\.((m3u8)|(mpd))($|[?#])/i;
-const SUBTITLE_PATTERN = /\/subtitles?\//i;
-const TRAILER_PATTERN = /\/trailers?\//i;
+// Runs in the background: queues downloads from the site's own pages, keeps the
+// toolbar badge current, renews expired links and says when things are done.
+importScripts("lib/site.js", "lib/worker.js");
 
-const state = {
-  captureByTab: new Map(),
-};
+const TICK = "tick";
+const LINK_RETRY_MS = 60_000;
 
+let socket = null;
+let connecting = false;
+let snapshot = null;
+let known = null; // item id -> status, survives service worker restarts in session storage
+const linkAttempts = new Map();
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
+// ---------------------------------------------------------------- live connection
 
-
-function normalizeHeaders(requestHeaders = []) {
-  const headers = {};
-  for (const entry of requestHeaders) {
-    const key = String(entry.name || "").trim().toLowerCase();
-    const value = String(entry.value || "").trim();
-    if (!key || !value) continue;
-    headers[key] = value;
-  }
-  return headers;
-}
-
-
-function deriveOrigin(url) {
+async function watch() {
+  if (socket || connecting) return;
+  connecting = true;
   try {
-    const parsed = new URL(url);
-    return `${parsed.protocol}//${parsed.host}`;
-  } catch (error) {
-    return null;
-  }
-}
-
-
-function manifestKind(url) {
-  if (SUBTITLE_PATTERN.test(url)) return "subtitle";
-  if (TRAILER_PATTERN.test(url)) return "trailer";
-  return "video";
-}
-
-
-function upsertManifest(tabId, url, patch) {
-  const capture = state.captureByTab.get(tabId);
-  if (!capture) return;
-  const existing = capture.manifests.get(url) || { url, kind: manifestKind(url), headers: {} };
-  capture.manifests.set(url, {
-    ...existing,
-    ...patch,
-    headers: {
-      ...(existing.headers || {}),
-      ...(patch.headers || {}),
-    },
-  });
-}
-
-
-function bestManifestCandidate(capture, preferredManifest) {
-  if (!capture) return null;
-  const candidates = Array.from(capture.manifests.values())
-    .filter((candidate) => MANIFEST_PATTERN.test(candidate.url))
-    .filter((candidate) => candidate.kind !== "subtitle" && candidate.kind !== "trailer");
-
-  if (!candidates.length) {
-    return null;
-  }
-
-  const score = (candidate) => {
-    const url = candidate.url.toLowerCase();
-    let value = 0;
-    if (preferredManifest && candidate.url === preferredManifest) value += 600;
-    if (!url.includes("/index-")) value += 140;
-    if (!url.includes("/seg-")) value += 140;
-    if (!url.includes("iframes")) value += 50;
-    if (/\/hls\d*\//.test(url)) value += 80;
-    if (candidate.statusCode && candidate.statusCode < 400) value += 40;
-    if (candidate.headers && Object.keys(candidate.headers).length) value += 40;
-    return value;
-  };
-
-  candidates.sort((left, right) => score(right) - score(left));
-  return candidates[0];
-}
-
-
-function bestFallbackManifest(candidates, preferredManifest) {
-  const items = Array.isArray(candidates)
-    ? candidates.filter((candidate) => MANIFEST_PATTERN.test(String(candidate || "")))
-    : [];
-
-  if (!items.length) {
-    return null;
-  }
-
-  const score = (url) => {
-    const value = String(url || "").toLowerCase();
-    let result = 0;
-    if (preferredManifest && url === preferredManifest) result += 600;
-    if (!value.includes("/index-")) result += 140;
-    if (!value.includes("/seg-")) result += 140;
-    if (!value.includes("iframes")) result += 50;
-    if (/\/hls\d*\//.test(value)) result += 80;
-    return result;
-  };
-
-  items.sort((left, right) => score(right) - score(left));
-  return items[0];
-}
-
-
-async function ensureTabHelper(tabId) {
-  try {
-    await chrome.scripting.executeScript({
-      target: { tabId },
-      files: ["content_script.js"],
-    });
-  } catch (error) {
-    // The helper is usually already present on Kino.pub pages.
-  }
-}
-
-
-async function sendTabCommand(tabId, message, timeoutMs = 10000) {
-  const deadline = Date.now() + timeoutMs;
-  let lastError = null;
-  let injected = false;
-
-  while (Date.now() < deadline) {
-    try {
-      const response = await chrome.tabs.sendMessage(tabId, message);
-      if (response?.error) {
-        throw new Error(response.error);
+    const opened = await KPWorker.connect(
+      (next) => handleSnapshot(next).catch(console.error),
+      () => {
+        if (socket !== opened) return;
+        socket = null;
+        // Closed while work was going on: the alarm reconnects once the worker is back.
+        if (snapshot?.items.some(KPWorker.isPending)) showBadge("off", "#8089a0", "The download worker stopped");
+        snapshot = null;
       }
-      return response;
-    } catch (error) {
-      lastError = error;
-      if (!injected) {
-        injected = true;
-        await ensureTabHelper(tabId);
-      }
-      await sleep(250);
-    }
-  }
-
-  throw lastError || new Error("Timed out waiting for the page helper.");
-}
-
-
-async function waitForManifest(tabId, timeoutMs, preferredManifest) {
-  const deadline = Date.now() + timeoutMs;
-  let candidate = bestManifestCandidate(state.captureByTab.get(tabId), preferredManifest);
-  while (!candidate && Date.now() < deadline) {
-    await sleep(300);
-    candidate = bestManifestCandidate(state.captureByTab.get(tabId), preferredManifest);
-  }
-  return candidate;
-}
-
-
-function mergeRequestHeaders(candidateHeaders, pageUrl, userAgent) {
-  const headers = { ...(candidateHeaders || {}) };
-  if (userAgent && !headers["user-agent"]) {
-    headers["user-agent"] = userAgent;
-  }
-  if (pageUrl && !headers["referer"]) {
-    headers["referer"] = pageUrl;
-  }
-  const origin = deriveOrigin(pageUrl);
-  if (origin && !headers["origin"]) {
-    headers["origin"] = origin;
-  }
-  if (!headers["accept"]) {
-    headers["accept"] = "*/*";
-  }
-  return headers;
-}
-
-
-async function waitForTabComplete(tabId, timeoutMs = 20000) {
-  const existing = await chrome.tabs.get(tabId);
-  if (existing.status === "complete") {
-    return existing;
-  }
-
-  return await new Promise((resolve, reject) => {
-    const timeoutId = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
-      reject(new Error("Timed out waiting for the Kino.pub tab to finish reloading."));
-    }, timeoutMs);
-
-    const listener = (updatedTabId, changeInfo, tab) => {
-      if (updatedTabId !== tabId) {
-        return;
-      }
-      if (changeInfo.status === "complete") {
-        clearTimeout(timeoutId);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve(tab);
-      }
-    };
-
-    chrome.tabs.onUpdated.addListener(listener);
-  });
-}
-
-
-async function reloadTabAndWait(tabId) {
-  await new Promise((resolve, reject) => {
-    let sawLoading = false;
-    const timeoutId = setTimeout(() => {
-      chrome.tabs.onUpdated.removeListener(listener);
-      reject(new Error("Timed out waiting for the Kino.pub tab to reload."));
-    }, 20000);
-
-    const listener = (updatedTabId, changeInfo, tab) => {
-      if (updatedTabId !== tabId) {
-        return;
-      }
-      if (changeInfo.status === "loading") {
-        sawLoading = true;
-        return;
-      }
-      if (changeInfo.status === "complete" && sawLoading) {
-        clearTimeout(timeoutId);
-        chrome.tabs.onUpdated.removeListener(listener);
-        resolve(tab);
-      }
-    };
-
-    chrome.tabs.onUpdated.addListener(listener);
-    chrome.tabs.reload(tabId).catch((error) => {
-      clearTimeout(timeoutId);
-      chrome.tabs.onUpdated.removeListener(listener);
-      reject(error);
-    });
-  });
-  await sleep(750);
-}
-
-
-async function inspectTab(tabId) {
-  await ensureTabHelper(tabId);
-  const response = await sendTabCommand(tabId, { type: "inspect_page" }, 10000);
-  return { preview: response.preview || response };
-}
-
-
-async function prepareTabDownloadAttempt(tabId, audioRequest, options = {}) {
-  const { reloadFirst = false } = options;
-  const request =
-    audioRequest && typeof audioRequest === "object"
-      ? audioRequest
-      : { pattern: String(audioRequest || ""), label: "" };
-  state.captureByTab.set(tabId, { manifests: new Map(), startedAt: Date.now() });
-
-  try {
-    if (reloadFirst) {
-      await reloadTabAndWait(tabId);
-    }
-
-    await ensureTabHelper(tabId);
-    const response = await sendTabCommand(
-      tabId,
-      {
-        type: "prepare_download",
-        audioPattern: request.pattern || "",
-        audioLabel: request.label || "",
-      },
-      30000
     );
-    const preview = response.preview || {};
-    const preferredManifest = response.manifest_url || preview.manifest_url || null;
-    const fallbackManifest = bestFallbackManifest(
-      response.manifest_candidates || preview.manifest_candidates || [],
-      preferredManifest
-    );
-    const manifestHint = preferredManifest || fallbackManifest;
-    let candidate = bestManifestCandidate(state.captureByTab.get(tabId), manifestHint);
-
-    if (!candidate && !manifestHint) {
-      candidate = await waitForManifest(tabId, 6000, preferredManifest);
-    }
-
-    const manifestUrl =
-      preferredManifest ||
-      candidate?.url ||
-      fallbackManifest;
-
-    if (!manifestUrl) {
-      throw new Error("No manifest request was captured for this page. Refresh the Kino.pub tab once and try again.");
-    }
-
-    return {
-      item: {
-        page: response.page_url || preview.page || "",
-        item_id: preview.item_id ?? null,
-        title: preview.title || "",
-        subtitle: preview.subtitle || null,
-        full_title: preview.full_title || null,
-        queue_label: preview.queue_label || null,
-        year: preview.year || null,
-        duration: preview.duration || null,
-        poster: preview.poster || null,
-        kind: preview.kind || "movie",
-        show_title: preview.show_title || null,
-        season_number: preview.season_number ?? null,
-        episode_number: preview.episode_number ?? null,
-        episode_title: preview.episode_title || null,
-        audio_tracks: Array.isArray(preview.audio_tracks) ? preview.audio_tracks : [],
-        audio_label: response.selected_audio_label || preview.audio_label || null,
-        selected_audio_index: response.selected_audio_index ?? null,
-        manifest_url: manifestUrl,
-        request_headers: mergeRequestHeaders(
-          candidate?.headers || response.request_headers || {},
-          response.page_url || preview.page || "",
-          response.user_agent || null
-        ),
-      },
-    };
+    socket = opened;
+    await chrome.alarms.create(TICK, { periodInMinutes: 1 });
   } finally {
-    state.captureByTab.delete(tabId);
+    connecting = false;
   }
 }
 
-
-async function prepareTabDownload(tabId, audioRequest) {
-  try {
-    return await prepareTabDownloadAttempt(tabId, audioRequest, { reloadFirst: false });
-  } catch (error) {
-    const message = String(error?.message || error);
-    if (!message.includes("No manifest request was captured for this page")) {
-      throw error;
-    }
-  }
-
-  return await prepareTabDownloadAttempt(tabId, audioRequest, { reloadFirst: true });
+function rest() {
+  const closing = socket;
+  socket = null;
+  snapshot = null;
+  closing?.close();
+  chrome.alarms.clear(TICK);
 }
 
+chrome.alarms.onAlarm.addListener((alarm) => {
+  if (alarm.name === TICK) watch();
+});
+chrome.runtime.onStartup.addListener(watch);
+chrome.runtime.onInstalled.addListener(watch);
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
-  if (message?.type === "inspect-tab") {
-    inspectTab(Number(message.tabId))
-      .then(sendResponse)
-      .catch((error) => sendResponse({ error: String(error?.message || error) }));
-    return true;
+// ---------------------------------------------------------------- reacting to changes
+
+async function handleSnapshot(next) {
+  snapshot = next;
+  if (!known) {
+    known = new Map(Object.entries((await chrome.storage.session.get({ known: {} })).known));
+  }
+  const pending = next.items.filter(KPWorker.isPending);
+  updateBadge(next.items, pending);
+
+  const changes = next.items.filter((item) => known.get(item.id) !== item.status);
+  if (changes.length || known.size !== next.items.length) {
+    const wasPending = new Map(known);
+    known = new Map(next.items.map((item) => [item.id, item.status]));
+    await chrome.storage.session.set({ known: Object.fromEntries(known) });
+    const fresh = (status) =>
+      changes.filter((item) => item.status === status && wasPending.has(item.id));
+    await announce(fresh("completed"), fresh("failed"), pending.length);
   }
 
-  if (message?.type === "prepare-tab-download") {
-    prepareTabDownload(Number(message.tabId), {
-      pattern: String(message.audioPattern || ""),
-      label: String(message.audioLabel || ""),
-    })
-      .then(sendResponse)
-      .catch((error) => sendResponse({ error: String(error?.message || error) }));
-    return true;
+  for (const item of pending) {
+    if (item.status === "needs_link") renewLink(item).catch(console.error);
   }
+  if (!pending.length && socket) rest();
+}
 
-  if (message?.type === "ping") {
-    sendResponse({ ok: true });
-    return false;
+function showBadge(text, color, title) {
+  chrome.action.setBadgeText({ text });
+  chrome.action.setBadgeBackgroundColor({ color });
+  chrome.action.setTitle({ title: title || "Kinopub Downloader" });
+}
+
+function updateBadge(items, pending) {
+  if (pending.length) {
+    const active = pending.filter((item) => item.status === "downloading");
+    const percent = active.length ? active.reduce((sum, item) => sum + item.percent, 0) / active.length : 0;
+    const title = `${pending.length} left` + (active.length ? ` · ${Math.round(percent * 100)}%` : "");
+    showBadge(String(pending.length), "#23a86e", title);
+  } else if (items.some((item) => item.status === "failed")) {
+    showBadge("!", "#ef5b5b", "A download failed");
+  } else {
+    showBadge("", "#23a86e");
   }
+}
 
-  return false;
+async function notify(id, title, message) {
+  if (!(await KPWorker.settings()).notifications) return;
+  chrome.notifications.create(id, { type: "basic", iconUrl: "icons/128.png", title, message });
+}
+
+async function announce(completed, failed, left) {
+  for (const item of failed) {
+    await notify(`failed:${item.id}`, "Download failed", `${item.label}\n${item.error || ""}`);
+  }
+  // One message per batch, not one per episode.
+  const { batch } = await chrome.storage.session.get({ batch: [] });
+  const done = [...batch, ...completed.map((item) => ({ label: item.label, output: item.output }))];
+  if (left || !done.length) {
+    if (completed.length) await chrome.storage.session.set({ batch: done });
+    return;
+  }
+  await chrome.storage.session.set({ batch: [], lastOutput: done.at(-1).output });
+  if (done.length === 1) await notify("done", "Ready to watch", done[0].label);
+  else await notify("done", `${done.length} downloads finished`, `Last one: ${done.at(-1).label}`);
+}
+
+chrome.notifications.onClicked.addListener(async (id) => {
+  chrome.notifications.clear(id);
+  if (id === "done") {
+    const { lastOutput } = await chrome.storage.session.get("lastOutput");
+    if (lastOutput) await KPWorker.open(lastOutput, "reveal").catch(console.error);
+  }
 });
 
+// ---------------------------------------------------------------- expired links
 
-chrome.webRequest.onBeforeRequest.addListener(
-  (details) => {
-    if (!state.captureByTab.has(details.tabId) || !MANIFEST_PATTERN.test(details.url)) {
-      return;
-    }
-    upsertManifest(details.tabId, details.url, {
-      method: details.method,
-      timeStamp: details.timeStamp,
-    });
-  },
-  { urls: ["https://*/*", "http://*/*"] }
-);
+async function findManifest(item) {
+  if (!KP.isSite(item.page)) throw new Error("Unknown site.");
+  if (item.kind === "episode") {
+    const episodes = await KP.loadSeason(new URL(item.page).origin, item.item_id, item.season);
+    return episodes.find((entry) => entry.mediaId === item.media_id)?.manifest;
+  }
+  return (await KP.loadItem(item.page)).episodes.find((entry) => entry.mediaId === item.media_id)?.manifest;
+}
 
-chrome.webRequest.onBeforeSendHeaders.addListener(
-  (details) => {
-    if (!state.captureByTab.has(details.tabId) || !MANIFEST_PATTERN.test(details.url)) {
-      return;
-    }
-    upsertManifest(details.tabId, details.url, {
-      headers: normalizeHeaders(details.requestHeaders),
-    });
-  },
-  { urls: ["https://*/*", "http://*/*"] },
-  ["requestHeaders", "extraHeaders"]
-);
+async function renewLink(item) {
+  if (Date.now() - (linkAttempts.get(item.id) || 0) < LINK_RETRY_MS) return;
+  linkAttempts.set(item.id, Date.now());
+  try {
+    const manifest = await findManifest(item);
+    if (!manifest) throw new Error("The site no longer offers this video.");
+    await KPWorker.refreshLink(item.id, manifest);
+  } catch (error) {
+    console.warn("Could not renew a link:", error);
+    await notify("signin", "Sign in to continue downloading", "Open the site and sign in. Downloads resume by themselves.");
+  }
+}
 
-chrome.webRequest.onCompleted.addListener(
-  (details) => {
-    if (!state.captureByTab.has(details.tabId) || !MANIFEST_PATTERN.test(details.url)) {
-      return;
+// ---------------------------------------------------------------- messages from pages
+
+/** What the site's pages need to paint their buttons: media id -> state. */
+function pageStatus(source) {
+  const media = {};
+  for (const file of source.library) {
+    if (file.media_id) media[file.media_id] = { status: "completed", percent: 1 };
+  }
+  for (const item of source.items) {
+    if (item.status !== "completed") media[item.media_id] = { status: item.status, percent: item.percent };
+  }
+  return { online: true, active: source.items.some(KPWorker.isPending), media };
+}
+
+/** Open site tabs check rarely while idle, so tell them when work starts. */
+async function nudgeTabs() {
+  const tabs = await chrome.tabs.query({ url: "https://*.zerkalo.xyz/*" });
+  await Promise.allSettled(tabs.map((tab) => chrome.tabs.sendMessage(tab.id, { type: "refresh" })));
+}
+
+const handlers = {
+  async status() {
+    try {
+      return pageStatus(snapshot || (await KPWorker.queue()));
+    } catch {
+      return { online: false, active: false, media: {} };
     }
-    upsertManifest(details.tabId, details.url, {
-      statusCode: details.statusCode,
-    });
   },
-  { urls: ["https://*/*", "http://*/*"] }
-);
+  async enqueue({ page, episodes }) {
+    const { quality, audio, subtitles } = await KPWorker.settings();
+    const choice = { quality, audio, subtitles };
+    const result = await KPWorker.add(episodes.map((episode) => KP.toRequest(page, episode, choice)));
+    await watch();
+    return result;
+  },
+  async watch() {
+    await watch();
+    await nudgeTabs();
+    return {};
+  },
+  async settings() {
+    return KPWorker.settings();
+  },
+};
+
+chrome.runtime.onMessage.addListener((message, _sender, reply) => {
+  const handler = handlers[message?.type];
+  if (!handler) return false;
+  handler(message).then(reply, (error) =>
+    reply({ error: error.message, offline: error instanceof KPWorker.WorkerOffline })
+  );
+  return true;
+});
